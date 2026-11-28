@@ -65,6 +65,15 @@ void SetPage(X86Context& ctx, int value) {
     Choose(ctx, kPausePageSelector, uint32_t(page));
 }
 
+// the story-mode manager the mission ids and StartMission belong to (its +0x26C ids, its +0x6C levels). Not the
+// frontend manager the script callbacks come through: that object's 64-entry caches occupy the same offsets, so it
+// would have its screens overwritten with mission ids.
+uint32_t MissionManager() {
+    const uint32_t app = kernel::R32(addr::kApp);
+    const uint32_t flow = app ? kernel::R32(app + addr::kAppFlow) : 0;
+    return flow ? kernel::R32(flow + addr::kAppFlowMissions) : 0;
+}
+
 }  // namespace
 
 const Mission kStoryMissions[kStoryMissionCount] = {
@@ -99,33 +108,8 @@ const Mission kFreeRoamMissions[kFreeRoamMissionCount] = {
     {"c10m45", "TBS_C10M45_NAME"},
 };
 
-void AddValidMissions(X86Context& ctx) {
-    const uint32_t manager = kernel::R32(addr::kFrontend);
-    if (!manager) return;
-    const uint32_t esp = ctx.esp, ecx = ctx.ecx;
-    auto add = [&](const Mission& m) {
-        // the id and the level its entry names (the mission's own directory) live on the guest's stack for the call
-        ctx.esp = (esp - 64) & ~3u;
-        const size_t length = std::strlen(m.id) + 1;
-        if (length > 60) return;
-        std::memcpy(kernel::HostPtr(ctx.esp), m.id, length);
-        ctx.ecx = manager;
-        kernel::CallGuest(ctx, addr::kAddValidMission, {ctx.esp, ctx.esp});
-    };
-    for (const Mission& m : kStoryMissions) add(m);
-    for (const Mission& m : kFreeRoamMissions) add(m);
-    ctx.esp = esp;
-    ctx.ecx = ecx;
-    static bool noted = false;
-    if (!noted) {
-        noted = true;
-        LOGI("mission select: the frontend's valid list has the %zu story and %zu challenge missions",
-             kStoryMissionCount, kFreeRoamMissionCount);
-    }
-}
-
 bool StartSelectedMission(X86Context& ctx, const char* selector) {
-    const uint32_t manager = kernel::R32(addr::kFrontend);
+    const uint32_t manager = MissionManager();
     const int index = Chosen(ctx, selector);
     const Mission* mission = MissionOf(index);
     if (!manager || index < 0 || !mission) return false;
@@ -149,7 +133,6 @@ bool StartSelectedMission(X86Context& ctx, const char* selector) {
 bool MissionCallback(X86Context& ctx, uint32_t owner) {
     switch (owner) {
         case kMissionStartOwner:
-            AddValidMissions(ctx);  // a frontend made since the callbacks were registered
             StartSelectedMission(ctx, kMainMissionSelector);
             return true;
         case kMissionSelectOwner:

@@ -397,12 +397,27 @@ std::optional<Script> EditScript(const std::string& script, const Layout& l) {
         return v + nl;
     };
     // Mission / Free-Roam quick select (mission_menu.h): both menus name the missions by the string table keys the
-    // disc already has, and the host starts the row the player picked through the frontend's StartMission
-    auto mission_keys = [&](const Mission* story, size_t story_count, const Mission* free_roam, size_t free_count) {
-        std::string keys;
-        for (size_t i = 0; i < story_count; i++) keys += std::string(" ") + story[i].name_key;
-        for (size_t i = 0; i < free_count; i++) keys += std::string(" ") + free_roam[i].name_key;
-        return keys;
+    // disc already has, and the host starts the row the player picked through the story-mode StartMission
+    // A selector's TextSelection appends the items its line names (0x000E7C24 copies each into a 64-byte slot, up
+    // to 128), but the frontend's property parser reads a script line into a 256-byte stack buffer and doubles it
+    // 256 bytes above (0x000F9BF0), so a line past 255 characters overruns the guest stack. 75 mission keys do not
+    // fit one line: they go over lines that each stay well inside that buffer.
+    auto mission_lines = [&](const Mission* story, size_t story_count, const Mission* free_roam, size_t free_count,
+                             const std::string& indent) {
+        constexpr size_t kScriptLineLimit = 200;
+        const std::string start = indent + "TextSelection \"\"";
+        std::string lines, line = start;
+        auto add = [&](const char* key) {
+            if (line.size() + std::strlen(key) + 1 > kScriptLineLimit) {
+                lines += line + nl;
+                line = start;
+            }
+            line += ' ';
+            line += key;
+        };
+        for (size_t i = 0; i < story_count; i++) add(story[i].name_key);
+        for (size_t i = 0; i < free_count; i++) add(free_roam[i].name_key);
+        return lines + line + nl;
     };
 
     // the pause menu's Mission Select screen: a Story / Free Roam toggle and the missions, story first
@@ -434,8 +449,7 @@ std::optional<Script> EditScript(const std::string& script, const Layout& l) {
         sub += "    {" + nl;
         sub += "        text \"TBS_MENU_ITEM_MS_MISSION_SELECT\" 1" + nl + nl;
         sub += "        name \"pc_mission_selector\"" + nl;
-        sub += "        TextSelection \"\"" + mission_keys(kStoryMissions, kStoryMissionCount, kFreeRoamMissions,
-                                                            kFreeRoamMissionCount) + nl;
+        sub += mission_lines(kStoryMissions, kStoryMissionCount, kFreeRoamMissions, kFreeRoamMissionCount, "        ");
         sub += "        NamedValue \"PCMissionSelected\"" + nl + nl;
         sub += "        OnSelect function \"PCMissionSelect\" \"pc_mission_selector\"" + nl;
         sub += "        OnHighlight function \"UpdateControlButtonString\" \"DynamicControlButtonLabel\"  \"2\"" + nl;
@@ -472,8 +486,7 @@ std::optional<Script> EditScript(const std::string& script, const Layout& l) {
             const std::string indent = in.substr(line + 1, first - (line + 1));
             const size_t eol = in.find('\n', at);
             if (eol == std::string::npos) break;
-            inserts.push_back({eol + 1, indent + "TextSelection \"\"" +
-                                             mission_keys(kStoryMissions, kStoryMissionCount, nullptr, 0) + nl});
+            inserts.push_back({eol + 1, mission_lines(kStoryMissions, kStoryMissionCount, nullptr, 0, indent)});
             // start the mission before the selector moves on to its briefing screen: the host calls the frontend's
             // StartMission with the widget the click named (the screen's widgets are gone after the goto)
             const size_t next = in.find("AddTextSelector", eol);
@@ -1065,7 +1078,6 @@ void RegisterDisplayCallbacks(X86Context& ctx) {
         kernel::CallGuest(ctx, sync ? kRegisterCallback : kRegisterIntCallback, {ctx.esp, functor});
     }
     ctx.esp = esp;
-    AddValidMissions(ctx);
     RegisterControlsCallbacks(ctx);
 }
 

@@ -4,11 +4,13 @@
 
 struct X86Context;
 
-// Mission / Free-Roam quick select (issue #26), all in the game's own Dolly frontend. The frontend keeps one list of
-// the missions its StartMission will start (AddValidMission, 0x000B4C30; 0x80 entries at +0x26C, the id copied
-// beside each at +0x6C); StartMission (0x000BC770, thiscall mode, id, 1, 1) refuses any id not in it. The host fills
-// the list with every mission the disc ships and then starts the one the player picked: the disc's own
-// "mission_selector" on fe_real.txt's main menu, and the "pc_missions" screen this adds to the pause menu.
+// Mission / Free-Roam quick select (issue #26), all in the game's own Dolly frontend. The story-mode manager (the
+// app's flow manager at addr::kApp + 0x54, its mission manager at +0x20) keeps the mission ids its StartMission
+// (0x000BC770, thiscall mode, id, 1, 1) will start at +0x26C and the level each one loads at +0x6C, and the disc
+// fills both itself. StartMission refuses any id not in the list. The host only starts the mission the player picked:
+// the disc's own "mission_selector" on fe_real.txt's main menu, and the "pc_missions" screen this adds to the
+// pause menu. The frontend manager (addr::kFrontend) is another object: its 64-entry caches sit where the mission
+// arrays would be, so the mission methods must not be called on it.
 namespace hulk {
 
 // a mission: the directory it lives in (art\missions\<id>\<id>.dh) and the string table key that names it
@@ -35,9 +37,7 @@ inline constexpr uint32_t kMissionStartOwner = 0x172;   // PCMissionStart: A on 
 inline constexpr uint32_t kMissionPageOwner = 0x173;    // PCMissionPageChanged: Story / Free Roam
 inline constexpr uint32_t kMissionSelectedOwner = 0x174;  // PCMissionSelectedChanged: the chosen row
 
-// puts every mission in the frontend's valid list, once per frontend (the manager kFrontend points at)
-void AddValidMissions(X86Context& ctx);
-// starts the mission the named TextSelector of the current screen has chosen, through the frontend's StartMission
+// starts the mission the named TextSelector of the current screen has chosen, through the story-mode StartMission
 bool StartSelectedMission(X86Context& ctx, const char* selector);
 // the screen's function callbacks through the shared handler: true when it was one of theirs
 bool MissionCallback(X86Context& ctx, uint32_t owner);

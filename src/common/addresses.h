@@ -22,9 +22,10 @@ inline constexpr uint32_t kTextSelectorType = 0x0049DBBC;     // TextSelector ty
 inline constexpr uint32_t kHSliderVtable = 0x0040C48C;
 inline constexpr uint32_t kTextSelectorVtable = 0x0040C4E4;
 inline constexpr uint32_t kFrontend = 0x004E0A60;             // the FE manager
-inline constexpr uint32_t kAddValidMission = 0x000B4B60;      // thiscall (id, level): the FE's valid mission list
-inline constexpr uint32_t kStartMission = 0x000BC5C0;         // thiscall (mode, id, 1, 1): starts one of them
+inline constexpr uint32_t kStartMission = 0x000BC5C0;         // thiscall (mode, id, 1, 1): starts a mission
 inline constexpr uint32_t kApp = 0x004DD700;                  // the app, its flow manager at +0x54
+inline constexpr uint32_t kAppFlow = 0x54;                    // the app's flow manager
+inline constexpr uint32_t kAppFlowMissions = 0x20;            // its story-mode manager: mission ids at +0x26C, levels at +0x6C
 inline constexpr uint32_t kCameraInvertX = 0x004DD83A, kCameraInvertY = 0x004DD83B;
 inline constexpr uint32_t kFiberTlsIndex = 0x004E5A9C;
 inline constexpr uint32_t kSwitchToFiber = 0x0035551D, kDeleteFiber = 0x0035550A, kFiberBootstrap = 0x00355439;
@@ -99,9 +100,10 @@ inline constexpr uint32_t kTextSelectorType = 0x0049FCFC;
 inline constexpr uint32_t kHSliderVtable = 0x0040CF54;
 inline constexpr uint32_t kTextSelectorVtable = 0x0040CFAC;
 inline constexpr uint32_t kFrontend = 0x004E2BA0;
-inline constexpr uint32_t kAddValidMission = 0x000B4C30;      // thiscall (id, level): the FE's valid mission list
-inline constexpr uint32_t kStartMission = 0x000BC770;         // thiscall (mode, id, 1, 1): starts one of them
+inline constexpr uint32_t kStartMission = 0x000BC770;         // thiscall (mode, id, 1, 1): starts a mission
 inline constexpr uint32_t kApp = 0x004DF840;
+inline constexpr uint32_t kAppFlow = 0x54;                    // the app's flow manager
+inline constexpr uint32_t kAppFlowMissions = 0x20;            // its story-mode manager: mission ids at +0x26C, levels at +0x6C
 inline constexpr uint32_t kCameraInvertX = 0x004DF97A, kCameraInvertY = 0x004DF97B;
 inline constexpr uint32_t kFiberTlsIndex = 0x004E7BDC;
 inline constexpr uint32_t kSwitchToFiber = 0x00350EBD, kDeleteFiber = 0x00350EAA, kFiberBootstrap = 0x00350DD9;

@@ -46,8 +46,9 @@ static uint32_t next_alloc = 0x10000;
 static std::vector<std::string> widgets;
 static std::map<std::string, uint32_t> widget_of;  // a widget keeps its address while the screen is up
 static std::vector<std::pair<uint32_t, uint32_t>> selections;  // widget, index
-static std::vector<std::string> valid_missions;  // AddValidMission(id, level)
+static std::vector<std::string> valid_missions;  // AddValidMission(id, level), which the host must not call
 static std::vector<std::string> started;         // StartMission("oneshot", id, 1, 1)
+static uint32_t started_on = 0;                  // StartMission's this: the story-mode manager
 constexpr uint32_t kWidgets = 0x40000, kWIdgetStride = 0x200, kVtable = 0x50000, kSetSelection = 0x777000;
 uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t count) {
     if (fn == 0x0008D730 && count == 1) {
@@ -84,6 +85,7 @@ uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t co
     }
     if (fn == 0x000BC770 && count == 4) {  // StartMission: mode, id, 1, 1
         started.push_back(reinterpret_cast<const char*>(g_base + args[1]));
+        started_on = ctx.ecx;
         return 1;
     }
     std::printf("unexpected guest call %08X\n", fn);
@@ -311,6 +313,21 @@ int main(int argc, char** argv) {
     Check(std::memcmp(back.data(), rcf.data(), back.size()) == 0, "back to the keyboard's prompts");
     std::string main_menu, pause_menu;
     for (const std::string& s : scripts) (s.find("AddScreen \"main\"") != std::string::npos ? main_menu : pause_menu) = s;
+    // The frontend's property parser reads a script line into a 256-byte stack buffer and duplicates it 256 bytes
+    // above (0x000F9BF0), so a longer line overruns the guest stack: every line the editor writes must stay under it
+    for (const std::string* script : {&main_menu, &pause_menu}) {
+        size_t longest = 0, start = 0, longest_at = 0;
+        for (size_t i = 0; i <= script->size(); i++) {
+            if (i == script->size() || (*script)[i] == '\n') {
+                if (i - start > longest) longest = i - start, longest_at = start;
+                start = i + 1;
+            }
+        }
+        if (!Check(longest < 256, "every script line fits the frontend's 256-byte line buffer")) {
+            std::printf("  %zu chars at offset %zu: %s\n", longest, longest_at,
+                        script->substr(longest_at, std::min<size_t>(longest, 80)).c_str());
+        }
+    }
     // Options > Cheats (cheats.h): a row after Display Options, two screens of selectors, levels as they are
     for (const std::string* script : {&main_menu, &pause_menu}) {
         const bool main = script == &main_menu;
@@ -471,6 +488,9 @@ int main(int argc, char** argv) {
     X86Context ctx{};
     ctx.esp = 0x80000;
     kernel::W32(0x004E2BA0, 0x9000);  // the frontend's manager (addr::kFrontend, the European release)
+    kernel::W32(0x004DF840, 0x9100);  // the app (addr::kApp)
+    kernel::W32(0x9154, 0x9200);      // its flow manager (+0x54)
+    kernel::W32(0x9220, 0x9300);      // its story-mode manager (+0x20): the mission ids and StartMission's this
     hulk::RegisterDisplayCallbacks(ctx);
     Check(ctx.esp == 0x80000, "the guest's stack is as it was");
     Check(kernel::registered.size() == 38, "display, cheat and mission callbacks plus the Controls entry");
@@ -505,10 +525,9 @@ int main(int argc, char** argv) {
               "the chosen row");
     }
     Check(kernel::registered.back().first == "PCBindingPageChanged", "native Controls callbacks registered");
-    // every mission of the disc is in the frontend's valid list, which StartMission checks
-    Check(kernel::valid_missions.size() == 75 && kernel::valid_missions.front() == "c00m01" &&
-              kernel::valid_missions.back() == "c10m45",
-          "the frontend's valid list has the 35 story and 40 challenge missions");
+    // the disc's story-mode manager already holds every mission its StartMission checks, with the level each loads:
+    // the host starts a row and never adds to that list (the frontend manager's caches sit where its arrays would be)
+    Check(kernel::valid_missions.empty(), "the host leaves the story-mode manager's mission list alone");
     Check(!hulk::DisplaySync(ctx, 0x00123456), "a real Print owner goes to the game");
     ctx.ecx = 0xABCD;
     Check(hulk::DisplaySync(ctx, 0x109), "the sync");
@@ -590,7 +609,8 @@ int main(int argc, char** argv) {
     kernel::W32(kernel::widget_of["mission_selector"] + hulk::kSelectorSelection, 34);
     Check(hulk::DisplaySync(ctx, hulk::kMissionStartOwner) && kernel::started.back() == "c07m03",
           "and the last story mission at its last row");
-    Check(kernel::valid_missions.size() == 75, "the frontend's list is still the 75 missions");
+    Check(kernel::started_on == 0x9300, "StartMission runs on the story-mode manager, not the frontend manager");
+    Check(kernel::valid_missions.empty(), "the story-mode manager's mission list is left as the disc filled it");
     Check(!hulk::DisplaySync(ctx, 0x00123456), "a real Print owner still goes to the game");
 
 
