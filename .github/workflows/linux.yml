@@ -31,10 +31,10 @@ jobs:
         run: |
           shopt -s nullglob
           for patch in "$PWD"/patches/*.patch; do
-            if git -C sdk apply --reverse --check "$patch" 2>/dev/null; then
+            if git -C sdk apply --ignore-whitespace --reverse --check "$patch" 2>/dev/null; then
               echo "already applied: $patch"
             else
-              git -C sdk apply "$patch"
+              git -C sdk apply --ignore-whitespace "$patch"
             fi
           done
 
