@@ -68,7 +68,9 @@ void LoadCustomSettings(const void* table_ptr) {
         SetCameraDistance(int(std::clamp<int64_t>(*v, kMinCameraDistance, kMaxCameraDistance)));
     if (auto v = t["renderer"].value<std::string>()) {
         g_renderer = *v == "d3d11" ? "d3d11" : "auto";
+#ifdef _WIN32
         if (g_renderer == "d3d11") SetEnvironmentVariableW(L"XBE_RENDERER", L"d3d11");
+#endif
     }
     if (auto v = t["language"].value<std::string>()) {
         Language language;
