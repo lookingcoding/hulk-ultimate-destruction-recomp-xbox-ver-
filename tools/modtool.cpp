@@ -109,7 +109,7 @@ bool Interactive() {
 #ifdef _WIN32
     return true;  // double-clicked, so the console closes as soon as this returns
 #else
-    return ::isatty(::STDIN_FILENO) != 0;
+    return ::isatty(STDIN_FILENO) != 0;
 #endif
 }
 
