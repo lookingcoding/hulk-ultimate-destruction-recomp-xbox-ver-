@@ -30,7 +30,7 @@ jobs:
       - name: Apply the SDK patches
         run: |
           shopt -s nullglob
-          for patch in patches/*.patch; do
+          for patch in "$PWD"/patches/*.patch; do
             if git -C sdk apply --reverse --check "$patch" 2>/dev/null; then
               echo "already applied: $patch"
             else

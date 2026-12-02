@@ -1,0 +1,175 @@
+diff --git a/runtime/audio/sdl_audio.cpp b/runtime/audio/sdl_audio.cpp
+new file mode 100644
+index 0000000..3527e47
+--- /dev/null
++++ b/runtime/audio/sdl_audio.cpp
+@@ -0,0 +1,73 @@
++// mixer output through SDL3 (non-Windows hosts)
++#ifndef _WIN32
++
++#include <SDL3/SDL.h>
++
++#include <chrono>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++#include "app/app.h"
++#include "audio/audio.h"
++#include "core/log.h"
++
++namespace audio {
++namespace {
++
++struct StreamState {
++    std::function<void(float*, uint32_t)> render;
++    std::vector<float> scratch;
++};
++
++void SDLCALL AudioCallback(void* userdata, SDL_AudioStream* stream, int additional_amount, int /*total_amount*/) {
++    if (additional_amount <= 0) return;
++    auto* state = static_cast<StreamState*>(userdata);
++    const uint32_t frames = uint32_t(additional_amount) / (sizeof(float) * 2);
++    if (!frames) return;
++    if (state->scratch.size() < size_t(frames) * 2) state->scratch.resize(size_t(frames) * 2);
++    state->render(state->scratch.data(), frames);
++    SDL_PutAudioStreamData(stream, state->scratch.data(), int(frames * sizeof(float) * 2));
++}
++
++}  // namespace
++
++void StartOutput(std::function<void(float*, uint32_t)> render) {
++    if (app::kGame.background_test && app::kGame.background_test()) {
++        LOGR("test fixture: audio output disabled before SDL audio initialization; silent mixer clock active");
++        std::thread([render] {
++            constexpr uint32_t frames = kRate / 100;
++            std::vector<float> discard(frames * 2);
++            auto next = std::chrono::steady_clock::now();
++            for (;;) {
++                render(discard.data(), frames);
++                next += std::chrono::milliseconds(10);
++                std::this_thread::sleep_until(next);
++            }
++        }).detach();
++        return;
++    }
++
++    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
++        LOGE("audio: SDL_InitSubSystem(SDL_INIT_AUDIO) failed: %s", SDL_GetError());
++        return;
++    }
++    auto* state = new StreamState{std::move(render), {}};
++    SDL_AudioSpec spec{};
++    spec.format = SDL_AUDIO_F32;
++    spec.channels = 2;
++    spec.freq = int(kRate);
++    SDL_AudioStream* stream =
++        SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, AudioCallback, state);
++    if (!stream) {
++        LOGE("audio: SDL_OpenAudioDeviceStream failed: %s", SDL_GetError());
++        delete state;
++        return;
++    }
++    SDL_ResumeAudioStreamDevice(stream);
++    LOGR("audio: SDL3 output started at %u Hz", kRate);
++}
++
++}  // namespace audio
++
++#endif
+diff --git a/runtime/audio/xaudio2.cpp b/runtime/audio/xaudio2.cpp
+index f95ebf5..7eddd23 100644
+--- a/runtime/audio/xaudio2.cpp
++++ b/runtime/audio/xaudio2.cpp
+@@ -1,4 +1,5 @@
+ // mixer output through XAudio2
++#ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+@@ -9,14 +10,32 @@
+ #include <xaudio2.h>
+ 
+ #include <thread>
++#include <chrono>
+ #include <vector>
+ 
+ #include "audio/audio.h"
++#include "app/app.h"
+ #include "core/log.h"
+ 
+ namespace audio {
+ 
+ void StartOutput(std::function<void(float*, uint32_t)> render) {
++    if (app::kGame.background_test && app::kGame.background_test()) {
++        LOGR("test fixture: audio output disabled before XAudio2 initialization; silent mixer clock active");
++        // The game waits for streaming cursors. Advance its mixer while discarding
++        // every sample; never create an audio device or alter system volume.
++        std::thread([render] {
++            constexpr uint32_t frames = kRate / 100;
++            std::vector<float> discard(frames * 2);
++            auto next = std::chrono::steady_clock::now();
++            for (;;) {
++                render(discard.data(), frames);
++                next += std::chrono::milliseconds(10);
++                std::this_thread::sleep_until(next);
++            }
++        }).detach();
++        return;
++    }
+     std::thread([render] {
+         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+         IXAudio2* xa = nullptr;
+@@ -36,7 +55,6 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
+             LOGE("audio: XAudio2 unavailable (%08X), no sound", unsigned(hr));
+             return;
+         }
+-        voice->Start();
+         constexpr uint32_t kFrames = kRate / 100;
+         constexpr uint32_t kMinQueued = 3;
+         constexpr uint32_t kMaxQueued = 10;
+@@ -44,15 +62,26 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
+         constexpr uint32_t kSlots = kMaxQueued + 1;
+         std::vector<float> bufs(kSlots * kFrames * 2);
+         uint32_t depth = kMinQueued;
++        bool playing = false;
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+         for (uint32_t n = 0;;) {
+             XAUDIO2_VOICE_STATE st;
+             voice->GetState(&st, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+             // a starved voice crackles: queue one buffer more each time, up to kMaxQueued
+-            if (n && !st.BuffersQueued && depth < kMaxQueued) {
++            if (playing && !st.BuffersQueued && depth < kMaxQueued) {
+                 depth++;
+                 LOGI("audio: output starved, queueing %u ms", depth * 10);
+             }
+             if (st.BuffersQueued >= depth) {
++                if (!playing) {
++                    hr = voice->Start();
++                    if (FAILED(hr)) {
++                        LOGE("audio: source voice start failed (%08X)", unsigned(hr));
++                        return;
++                    }
++                    playing = true;
++                    LOGI("audio: output started with %u ms buffered", depth * 10);
++                }
+                 Sleep(2);
+                 continue;
+             }
+@@ -61,10 +90,15 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
+             XAUDIO2_BUFFER xb{};
+             xb.AudioBytes = kFrames * 8;
+             xb.pAudioData = reinterpret_cast<const BYTE*>(b);
+-            voice->SubmitSourceBuffer(&xb);
++            hr = voice->SubmitSourceBuffer(&xb);
++            if (FAILED(hr)) {
++                LOGE("audio: buffer submission failed (%08X)", unsigned(hr));
++                return;
++            }
+             n++;  // only a submitted buffer takes a slot, XAudio2 still reads the queued ones
+         }
+     }).detach();
+ }
+ 
+ }  // namespace audio
++#endif

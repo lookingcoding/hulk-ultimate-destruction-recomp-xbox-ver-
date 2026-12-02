@@ -1,5 +1,5 @@
 diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
-index 4da26d5..a38945c 100644
+index 22e033f..2b8e732 100644
 --- a/cmake/XbeRecomp.cmake
 +++ b/cmake/XbeRecomp.cmake
 @@ -28,6 +28,20 @@ FetchContent_MakeAvailable(zydis tomlplusplus imgui SDL3)
@@ -33,14 +33,13 @@ index 4da26d5..a38945c 100644
      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_GAME_CONFIGS} ${XBE_COMPILER_DIR}/config
      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_COMPILER_HEADERS} ${XBE_COMPILER_DIR}/include/cpu
      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_FREESTANDING_HEADERS} ${XBE_COMPILER_DIR}/include/freestanding
-@@ -68,10 +81,14 @@ set(XBE_IMGUI_SOURCES
+@@ -68,13 +81,19 @@ set(XBE_IMGUI_SOURCES
      ${imgui_SOURCE_DIR}/imgui.cpp
      ${imgui_SOURCE_DIR}/imgui_draw.cpp
      ${imgui_SOURCE_DIR}/imgui_tables.cpp
 -    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
 -    ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
--    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
--    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
+-    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
 +    ${imgui_SOURCE_DIR}/imgui_widgets.cpp)
 +# the Win32 and Direct3D backends are what the Windows host draws the overlay with
 +if(WIN32)
@@ -51,4 +50,24 @@ index 4da26d5..a38945c 100644
 +endif()
  
  file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
- # SDL's headers go to the input code alone (it is linked LINK_ONLY)
+-# SDL's headers go to the input code alone (it is linked LINK_ONLY)
+-set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
++# SDL's headers go to the input and non-Windows audio code (it is linked LINK_ONLY)
++set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp ${XBE_SDK_DIR}/runtime/audio/sdl_audio.cpp
++                            PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+ 
+ # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
+ # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
+@@ -117,9 +136,10 @@ function(add_xbe_image target xbe config partitions game_dir)
+     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR})
+     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
+     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
++    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d12 d3d11 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+     target_link_libraries(${target} PRIVATE ${GEN}/code.lib delayimp)
+-    target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/delayload:${target}.dll)
++    target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/delayload:${target}.dll
++        -Wl,/delayload:d3d12.dll)  # a PC without Direct3D 12 starts with the Direct3D 11 renderer (gpu/d3d11.cpp)
+ 
+     # without a C runtime: the executable passes on what the code calls
+     add_library(${target}_code SHARED ${GEN_SOURCES})
