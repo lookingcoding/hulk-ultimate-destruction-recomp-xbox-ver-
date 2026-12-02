@@ -1,7 +1,11 @@
 #include "common/plugins.h"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -31,7 +35,11 @@ constexpr uint32_t kMaxGuestArgs = 16;
 constexpr uint32_t kMaxMemBytes = 0x01000000;  // one read or write, never a range that wraps
 
 struct Plugin {
+#ifdef _WIN32
     HMODULE module = nullptr;
+#else
+    void* module = nullptr;
+#endif
     const HulkPluginInfo* info = nullptr;
     std::string name;   // its info's, or the file's
     fs::path path;
@@ -261,6 +269,7 @@ const char* LuaLastError() { return hulk::lua::LastError(); }
 
 // ---------------------------------------------------------------- faults
 
+#ifdef _WIN32
 // the filter records the fault against the plugin the call was made for, and disables it once it has
 // faulted enough times
 unsigned RecordFault(unsigned long code) {
@@ -301,6 +310,11 @@ __declspec(noinline) unsigned CallUnload(void (*fn)(void)) {
         return 1;
     }
 }
+#else
+unsigned CallLoad(void (*fn)(HulkHostApi*), HulkHostApi* host) { fn(host); return 0; }
+unsigned CallTick(void (*fn)(float), float dt) { fn(dt); return 0; }
+unsigned CallUnload(void (*fn)(void)) { fn(); return 0; }
+#endif
 
 // ---------------------------------------------------------------- loading
 
@@ -325,7 +339,11 @@ std::string LowerExt(const fs::path& path) {
 bool IsPluginFile(const fs::path& path, std::error_code& ec) {
     if (!fs::is_regular_file(path, ec) || ec) return false;
     const std::string ext = LowerExt(path);
+#ifdef _WIN32
     return ext == ".dll" || ext == ".asi";
+#else
+    return ext == ".so" || ext == ".asi";
+#endif
 }
 
 // every plugin file of a folder: its own *.dll and *.asi, a name or folder starting with _ or . off
@@ -340,6 +358,7 @@ void Collect(const fs::path& dir, std::vector<fs::path>& files) {
 }
 
 void LoadPlugin(const fs::path& path) {
+#ifdef _WIN32
     HMODULE module = LoadLibraryW(path.c_str());
     if (!module) {
         LOGW("plugins: cannot load %s (%lu)", path.string().c_str(), GetLastError());
@@ -350,11 +369,23 @@ void LoadPlugin(const fs::path& path) {
     auto query = reinterpret_cast<QueryFn*>(reinterpret_cast<void*>(GetProcAddress(module, "HulkPluginQuery")));
     if (!query)
         query = reinterpret_cast<QueryFn*>(reinterpret_cast<void*>(GetProcAddress(module, "_HulkPluginQuery")));
+    auto close_module = [](HMODULE m) { FreeLibrary(m); };
+#else
+    void* module = dlopen(path.c_str(), RTLD_NOW);
+    if (!module) {
+        const char* err = dlerror();
+        LOGW("plugins: cannot load %s (%s)", path.string().c_str(), err ? err : "dlopen failed");
+        return;
+    }
+    using QueryFn = const HulkPluginInfo* ();
+    auto query = reinterpret_cast<QueryFn*>(dlsym(module, "HulkPluginQuery"));
+    auto close_module = [](void* m) { dlclose(m); };
+#endif
     const HulkPluginInfo* info = query ? query() : nullptr;
     if (!info || !info->api_version || info->api_version > HULK_PLUGIN_API_VERSION) {
         LOGW("plugins: %s is built for API version %u, this game has 1 to %u, left out",
              path.filename().string().c_str(), info ? info->api_version : 0, HULK_PLUGIN_API_VERSION);
-        FreeLibrary(module);
+        close_module(module);
         return;
     }
     Plugin plugin;
@@ -369,7 +400,7 @@ void LoadPlugin(const fs::path& path) {
     const unsigned faulted = info->OnLoad ? CallLoad(info->OnLoad, &g_host) : 0;
     g_calling = nullptr;
     if (faulted) {
-        FreeLibrary(module);
+        close_module(module);
         return;
     }
     g_plugins.push_back(std::move(plugin));

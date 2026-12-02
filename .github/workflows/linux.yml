@@ -1,0 +1,94 @@
+# Native Linux build (issue #30, Stage 1): configure with clang and Ninja, build the loader, the mod tool and the tests
+# that do not need a window or a GPU, run them, and keep the binaries. The recompiled game itself is still Win32 (its
+# window, input, audio and Direct3D layers are COM), so it is not configured here until Stage 2/3.
+name: Linux
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_DIR: build
+
+jobs:
+  build:
+    name: Ubuntu, clang and Ninja
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The SDK is a submodule; the port keeps its changes to it as patches in patches/, applied here in file name
+      # order because later patches share context with earlier ones (tools/Build.ps1 applies the same queue on Windows).
+      - name: Apply the SDK patches
+        run: |
+          shopt -s nullglob
+          for patch in patches/*.patch; do
+            if git -C sdk apply --reverse --check "$patch" 2>/dev/null; then
+              echo "already applied: $patch"
+            else
+              git -C sdk apply "$patch"
+            fi
+          done
+
+      # SDL3 (static, for controllers) is built from source by the SDK's CMake: these are the headers it looks for.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld ninja-build cmake pkg-config \
+            libasound2-dev libpulse-dev libaudio-dev libjack-jackd2-dev libsndio-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libdbus-1-dev libibus-1.0-dev libudev-dev libthai-dev libfribidi-dev \
+            libpipewire-0.3-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B "$BUILD_DIR" -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+
+      # The game's own systems and the tools, i.e. everything that is already portable. Naming the targets keeps this
+      # job to the port's scope: the Win32-only targets do not exist in a Linux configure.
+      - name: Build
+        run: >
+          cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target
+          hulk_loader hulk_modtool
+          hulk_simulation_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
+          hulk_cheat_tests hulk_native_screen_tests hulk_hint_eu_tests hulk_hint_usa_tests
+
+      - name: Test
+        run: ctest --test-dir "$BUILD_DIR" --output-on-failure
+
+      # The AppDir an AppImage is built from: the loader in usr/bin and an AppRun that starts it. game/, assets/ and
+      # the icon come from the player's download and the packaging step of Stage 2.
+      - name: Prepare the AppDir
+        run: |
+          appdir="$BUILD_DIR/AppDir"
+          install -Dm755 "$BUILD_DIR/Hulk Recompiled" "$appdir/usr/bin/Hulk Recompiled"
+          install -Dm755 "$BUILD_DIR/Hulk Mod Tool" "$appdir/usr/bin/Hulk Mod Tool"
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          # The loader finds game/ and assets/ beside the executable through /proc/self/exe; it needs no environment.
+          exec "${APPDIR}/usr/bin/Hulk Recompiled" "$@"
+          EOF
+          chmod +x "$appdir/AppRun"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hulk-linux-x86_64
+          path: |
+            ${{ env.BUILD_DIR }}/Hulk Recompiled
+            ${{ env.BUILD_DIR }}/Hulk Mod Tool
+            ${{ env.BUILD_DIR }}/AppDir
+          if-no-files-found: error

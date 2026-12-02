@@ -1,7 +1,9 @@
 #include "common/lua_bridge.h"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -56,6 +58,7 @@ uint32_t g_probed_state = 0;
 bool g_global_api = true;
 
 // a guest call of ours: plain data only, so the handler can sit in the function itself (plugins.cpp does the same)
+#ifdef _WIN32
 __declspec(noinline) int GuestCall(uint32_t fn, uint32_t argc, const uint32_t* args, uint32_t& value) {
     __try {
         kernel::Thread* t = kernel::Current();
@@ -66,6 +69,14 @@ __declspec(noinline) int GuestCall(uint32_t fn, uint32_t argc, const uint32_t* a
         return 1;
     }
 }
+#else
+int GuestCall(uint32_t fn, uint32_t argc, const uint32_t* args, uint32_t& value) {
+    kernel::Thread* t = kernel::Current();
+    if (!t || !t->ctx || !mem::IsCommitted(fn)) return -1;
+    value = kernel::CallGuest(*t->ctx, fn, args, argc);
+    return 0;
+}
+#endif
 
 // lua_tonumber returns a lua_Number the x86 way, on the x87 stack (generated code, x87_push), so it is read back
 // from the context and popped: a wedged stack top would poison every later guest call.

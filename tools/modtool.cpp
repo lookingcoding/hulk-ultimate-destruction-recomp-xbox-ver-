@@ -1,19 +1,23 @@
-// Hulk Mod Tool.exe: copies every file out of the game's archives into a folder, with the paths a mod uses
+// Hulk Mod Tool: copies every file out of the game's archives into a folder, with the paths a mod uses
 // (src/common/mods.h). It reads the game in assets like the game does: the extracted files, else the first disc image.
-//   Hulk Mod Tool.exe                 extract to "Game Files" beside the assets folder
-//   Hulk Mod Tool.exe <folder>        extract to that folder
-// Files already there are left alone.
+//   Hulk Mod Tool                 extract to "Game Files" beside the assets folder
+//   Hulk Mod Tool <folder>        extract to that folder
+// Files already there are left alone. Windows adds .exe to the name; Linux installs it as Hulk Mod Tool.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "common/rcf.h"
 #include "kernel/disc.h"
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -21,15 +25,92 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <climits>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
 namespace {
 
-fs::path ExeDir() {
+#ifdef _WIN32
+using PathChar = wchar_t;  // the Win32 API and std::filesystem both speak UTF-16 there
+#else
+using PathChar = char;
+#endif
+using PathString = std::basic_string<PathChar>;
+
+#ifdef _WIN32
+
+fs::path ExePath() {
     std::wstring p(32768, L'\0');
     p.resize(GetModuleFileNameW(nullptr, p.data(), DWORD(p.size())));
-    return fs::path(p).parent_path();
+    return fs::path(p);
+}
+
+#else
+
+// /proc/self/exe: the tool's own path, so the assets folder is found however the tool was started (AppImage too)
+fs::path ExePath() {
+    std::string p(PATH_MAX, '\0');
+    ssize_t n = ::readlink("/proc/self/exe", p.data(), p.size() - 1);
+    return n > 0 ? fs::path(std::string(p.data(), size_t(n))) : fs::path{};
+}
+
+#endif
+
+fs::path ExeDir() { return ExePath().parent_path(); }
+
+// case-insensitive, like the Win32 file system: the archive names use either case
+PathChar LowerChar(PathChar c) {
+    if constexpr (std::is_same_v<PathChar, wchar_t>)
+        return PathChar(std::towlower(c));
+    else
+        return PathChar(std::tolower(static_cast<unsigned char>(c)));
+}
+
+PathString Lower(PathString s) {
+    for (PathChar& c : s) c = LowerChar(c);
+    return s;
+}
+
+bool EndsWithNoCase(const std::string& s, const char* suffix) {
+    size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; i++)
+        if (std::tolower(static_cast<unsigned char>(s[s.size() - n + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i])))
+            return false;
+    return true;
+}
+
+std::shared_ptr<FILE> OpenFile(const fs::path& path) {
+    auto close = [](FILE* f) {
+        if (f) std::fclose(f);
+    };
+#ifdef _WIN32
+    return std::shared_ptr<FILE>(_wfopen(path.c_str(), L"rb"), close);
+#else
+    return std::shared_ptr<FILE>(std::fopen(path.c_str(), "rb"), close);
+#endif
+}
+
+bool SeekFile(FILE* f, uint64_t at) {
+#ifdef _WIN32
+    return _fseeki64(f, int64_t(at), SEEK_SET) == 0;
+#else
+    return fseeko(f, off_t(at), SEEK_SET) == 0;
+#endif
+}
+
+// A terminal-only "Press Enter": a tool started from a desktop file, Steam or a script has no one to press it.
+bool Interactive() {
+#ifdef _WIN32
+    return true;  // double-clicked, so the console closes as soon as this returns
+#else
+    return ::isatty(::STDIN_FILENO) != 0;
+#endif
 }
 
 fs::path FindAssets() {
@@ -94,11 +175,11 @@ void Extract(const Source& src, const fs::path& out, std::ofstream& index) {
 
 }  // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int Run(int argc, PathChar** argv) {
     fs::path assets = FindAssets();
     if (assets.empty()) {
         std::cout << "No assets folder found beside or above this tool.\n";
-        std::cin.get();
+        if (Interactive()) std::cin.get();
         return 1;
     }
     fs::path out = argc > 1 ? fs::path(argv[1]) : assets.parent_path() / "Game Files";
@@ -108,28 +189,26 @@ int wmain(int argc, wchar_t** argv) {
     std::ofstream index(out / "file list.txt", std::ios::binary);
     index << "path inside the archive\tarchive\tbytes\r\n";
 
+    const PathString rcf_ext = Lower(fs::path(".rcf").native());
     if (fs::exists(assets / "default.xbe", ec)) {
         std::cout << "From the extracted game in " << assets.string() << "\n";
         for (auto& e : fs::directory_iterator(assets, ec)) {
-            std::wstring ext = e.path().extension().wstring();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-            if (!e.is_regular_file(ec) || ext != L".rcf") continue;
+            if (!e.is_regular_file(ec) || Lower(e.path().extension().native()) != rcf_ext) continue;
             auto path = e.path();
-            auto fp = std::shared_ptr<FILE>(_wfopen(path.c_str(), L"rb"), [](FILE* f) { if (f) std::fclose(f); });
+            auto fp = OpenFile(path);
             if (!fp) continue;
             Source src{path.filename().string(), uint64_t(fs::file_size(path, ec)),
                        [fp](uint64_t at, void* dst, size_t n) {
-                           _fseeki64(fp.get(), int64_t(at), SEEK_SET);
+                           if (!SeekFile(fp.get(), at)) return size_t(0);
                            return std::fread(dst, 1, n, fp.get());
                        }};
             Extract(src, out, index);
         }
     } else {
+        const PathString iso_ext = Lower(fs::path(".iso").native());
         std::vector<fs::path> isos;
         for (auto& e : fs::directory_iterator(assets, ec)) {
-            std::wstring ext = e.path().extension().wstring();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-            if (ext == L".iso") isos.push_back(e.path());
+            if (Lower(e.path().extension().native()) == iso_ext) isos.push_back(e.path());
         }
         std::sort(isos.begin(), isos.end());
         kernel::Disc disc;
@@ -142,12 +221,17 @@ int wmain(int argc, wchar_t** argv) {
             }
         if (!open) {
             std::cout << "No game in " << assets.string() << ": put your disc image (.iso) there first.\n";
-            std::cin.get();
+            if (Interactive()) std::cin.get();
             return 1;
         }
         const kernel::Disc::Entry* root = disc.Find(std::vector<std::string>{});
+        if (!root) {
+            std::cout << "The disc image in " << assets.string() << " has no file table.\n";
+            if (Interactive()) std::cin.get();
+            return 1;
+        }
         for (const kernel::Disc::Entry& e : root->children) {
-            if (e.dir || e.name.size() < 4 || _stricmp(e.name.c_str() + e.name.size() - 4, ".rcf") != 0) continue;
+            if (e.dir || !EndsWithNoCase(e.name, ".rcf")) continue;
             Source src{e.name, e.size, [&disc, &e](uint64_t at, void* dst, size_t n) -> size_t {
                            size_t total = 0;
                            while (total < n) {
@@ -163,8 +247,20 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::cout << "\nDone: " << g_written << " files written, " << g_kept << " already there";
     if (g_failed) std::cout << ", " << g_failed << " failed";
-    std::cout << ".\nCopy a file into mods\\<your mod name>\\ with the same path, edit it, and start the game.\n"
+    std::cout << ".\nCopy a file into mods" <<
+#ifdef _WIN32
+                     "\\<your mod name>\\"
+#else
+                     "/<your mod name>/"
+#endif
+              << " with the same path, edit it, and start the game.\n"
               << "Press Enter to close.\n";
-    if (argc <= 1) std::cin.get();
+    if (argc <= 1 && Interactive()) std::cin.get();
     return g_failed ? 1 : 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return Run(argc, argv); }
+#else
+int main(int argc, char** argv) { return Run(argc, argv); }
+#endif

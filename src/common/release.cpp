@@ -1,4 +1,5 @@
 #include "common/release.h"
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -7,6 +8,9 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cwctype>
@@ -28,11 +32,16 @@ namespace fs = std::filesystem;
 // each release's default.xbe and the executable recompiled from it, beside this one
 struct Release {
     const char* sha1;
-    const wchar_t* exe;
+    const char* exe;
 };
 const Release kReleases[] = {
-    {"8e4f5b90c59f10ffb8094862f7f6e6a7a7d76fd0", L"HulkRecompiled.exe"},     // title 56550039, entry 0020AAC6
-    {"d5e7da38af1c3acbf6babe2b11a3e4c849a33362", L"HulkRecompiledUSA.exe"},  // title 56550039, entry 0020A016
+#ifdef _WIN32
+    {"8e4f5b90c59f10ffb8094862f7f6e6a7a7d76fd0", "HulkRecompiled.exe"},     // title 56550039, entry 0020AAC6
+    {"d5e7da38af1c3acbf6babe2b11a3e4c849a33362", "HulkRecompiledUSA.exe"},  // title 56550039, entry 0020A016
+#else
+    {"8e4f5b90c59f10ffb8094862f7f6e6a7a7d76fd0", "HulkRecompiled"},         // title 56550039, entry 0020AAC6
+    {"d5e7da38af1c3acbf6babe2b11a3e4c849a33362", "HulkRecompiledUSA"},      // title 56550039, entry 0020A016
+#endif
 };
 
 // assets beside the exe or in a folder above it, as the runtime finds them (app/game_files.cpp)
@@ -92,6 +101,7 @@ void RunMatchingRelease() {
     std::error_code ec;
     if (!fs::is_regular_file(exe, ec)) return;  // the runtime offers to start the game anyway
 
+#ifdef _WIN32
     // the same arguments, to the executable built from this game
     std::wstring command = L"\"" + exe.wstring() + L"\"";
     int argc = 0;
@@ -108,8 +118,15 @@ void RunMatchingRelease() {
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    LOGI("release: the game in assets is %ls's, started it", r->exe);
+    LOGI("release: the game in assets is %s's, started it", r->exe);
     ExitProcess(0);
+#else
+    std::string exe_str = exe.string();
+    char* const argv[] = {exe_str.data(), nullptr};
+    LOGI("release: the game in assets is %s's, starting it", r->exe);
+    execv(exe_str.c_str(), argv);
+    LOGW("release: starting %s failed", exe_str.c_str());
+#endif
 }
 
 }  // namespace hulk

@@ -1,0 +1,54 @@
+diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
+index 4da26d5..a38945c 100644
+--- a/cmake/XbeRecomp.cmake
++++ b/cmake/XbeRecomp.cmake
+@@ -28,6 +28,20 @@ FetchContent_MakeAvailable(zydis tomlplusplus imgui SDL3)
+ # headers the generated code includes
+ set(XBE_COMPILER_DIR ${CMAKE_BINARY_DIR}/compiler)
+ get_filename_component(XBE_LLVM_BIN ${CMAKE_CXX_COMPILER} DIRECTORY)
++# the toolchain the player's PC builds the game's code with: MSVC's lld-link is the linker on Windows, ld.lld
++# elsewhere, and the driver is named clang, not clang.exe, outside Windows
++if(WIN32)
++    set(XBE_CLANG_TOOL ${XBE_LLVM_BIN}/clang.exe)
++    set(XBE_LINKER_TOOL ${XBE_LLVM_BIN}/lld-link.exe)
++else()
++    set(XBE_CLANG_TOOL ${XBE_LLVM_BIN}/clang)
++    set(XBE_LINKER_TOOL ${XBE_LLVM_BIN}/ld.lld)
++endif()
++set(XBE_TOOLCHAIN_FILES ${XBE_CLANG_TOOL} ${XBE_SDK_DIR}/tools/LLVM-LICENSE.txt)
++# a linker installed in the system bin directory rather than beside clang: the code build only needs it later
++if(EXISTS ${XBE_LINKER_TOOL})
++    list(APPEND XBE_TOOLCHAIN_FILES ${XBE_LINKER_TOOL})
++endif()
+ file(GLOB XBE_GAME_CONFIGS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml)
+ set(XBE_COMPILER_HEADERS ${XBE_SDK_DIR}/runtime/cpu/x86_ops.h ${XBE_SDK_DIR}/runtime/cpu/x86_context.h)
+ file(GLOB XBE_FREESTANDING_HEADERS CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/cpu/freestanding/*)
+@@ -42,8 +56,7 @@ endforeach()
+ add_custom_target(compiler_files ALL
+     COMMAND ${CMAKE_COMMAND} -E make_directory ${XBE_COMPILER_DIR}/config ${XBE_COMPILER_DIR}/include/cpu
+             ${XBE_COMPILER_DIR}/include/freestanding
+-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_LLVM_BIN}/clang.exe ${XBE_LLVM_BIN}/lld-link.exe
+-            ${XBE_SDK_DIR}/tools/LLVM-LICENSE.txt ${XBE_COMPILER_DIR}
++    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_TOOLCHAIN_FILES} ${XBE_COMPILER_DIR}
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_GAME_CONFIGS} ${XBE_COMPILER_DIR}/config
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_COMPILER_HEADERS} ${XBE_COMPILER_DIR}/include/cpu
+     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${XBE_FREESTANDING_HEADERS} ${XBE_COMPILER_DIR}/include/freestanding
+@@ -68,10 +81,14 @@ set(XBE_IMGUI_SOURCES
+     ${imgui_SOURCE_DIR}/imgui.cpp
+     ${imgui_SOURCE_DIR}/imgui_draw.cpp
+     ${imgui_SOURCE_DIR}/imgui_tables.cpp
+-    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+-    ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+-    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+-    ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
++    ${imgui_SOURCE_DIR}/imgui_widgets.cpp)
++# the Win32 and Direct3D backends are what the Windows host draws the overlay with
++if(WIN32)
++    list(APPEND XBE_IMGUI_SOURCES
++        ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
++        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
++        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
++endif()
+ 
+ file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
+ # SDL's headers go to the input code alone (it is linked LINK_ONLY)

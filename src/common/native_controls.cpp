@@ -1,6 +1,9 @@
+#include <cstdint>
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 #include "common/native_controls.h"
 #include "common/addresses.h"
 #include "common/bindings.h"
@@ -17,6 +20,24 @@
 #include <cstring>
 #include <cstdio>
 #include <optional>
+
+#ifndef _WIN32
+// The window messages and virtual keys the guest frontend sees, with Win32's values: the host layer maps an event to
+// the same code on every platform, so the tables below and the tests stay identical. Only the codes are needed here;
+// the window itself belongs to the platform layer.
+constexpr uint32_t WM_KILLFOCUS = 0x0008, WM_ACTIVATEAPP = 0x001C, WM_INPUT = 0x00FF;
+constexpr uint32_t WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105;
+constexpr uint32_t WM_KEYFIRST = 0x0100, WM_KEYLAST = 0x0109;
+constexpr uint32_t WM_MOUSEFIRST = 0x0200, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202;
+constexpr uint32_t WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205, WM_MBUTTONDOWN = 0x0207, WM_MBUTTONUP = 0x0208;
+constexpr uint32_t WM_MOUSEWHEEL = 0x020A, WM_XBUTTONDOWN = 0x020B, WM_XBUTTONUP = 0x020C;
+constexpr uint32_t WM_MOUSEHWHEEL = 0x020E, WM_MOUSELAST = 0x020E;
+constexpr uint32_t VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_MBUTTON = 0x04, VK_XBUTTON1 = 0x05, VK_XBUTTON2 = 0x06;
+constexpr uint32_t VK_ESCAPE = 0x1B;
+constexpr int XBUTTON1 = 0x0001, XBUTTON2 = 0x0002;
+constexpr intptr_t TRUE = 1, FALSE = 0;
+#define HIWORD(v) int((uint32_t(uintptr_t(v)) >> 16) & 0xFFFF)
+#endif
 
 namespace hulk {
 namespace {

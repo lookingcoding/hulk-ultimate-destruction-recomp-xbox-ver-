@@ -2,6 +2,7 @@
 #include "common/bindings.h"
 #include <algorithm>
 #include <string>
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,6 +10,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 #include <toml++/toml.hpp>
 #include "common/camera.h"
 #include "common/cheats.h"

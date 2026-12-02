@@ -97,10 +97,26 @@ void WriteReadme(const fs::path& dir) {
            "  change does not show up in game, look there.\r\n";
 }
 
+FILE* OpenRead(const fs::path& path) {
+#ifdef _WIN32
+    return _wfopen(path.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
+void SeekRead(FILE* fp, uint64_t at) {
+#ifdef _WIN32
+    _fseeki64(fp, int64_t(at), SEEK_SET);
+#else
+    fseeko(fp, off_t(at), SEEK_SET);
+#endif
+}
+
 // the host file's bytes at, zeros past its end
 void ReadHost(const fs::path& path, uint64_t at, uint8_t* dst, size_t n) {
     std::memset(dst, 0, n);
-    FILE* fp = _wfopen(path.c_str(), L"rb");
+    FILE* fp = OpenRead(path);
     if (!fp) {
         // its reads come back as zeros, which is easy to miss: say so, once for each file
         static std::mutex mutex;
@@ -110,7 +126,7 @@ void ReadHost(const fs::path& path, uint64_t at, uint8_t* dst, size_t n) {
         if (warned.insert(key).second) LOGW("mods: cannot open %s, its reads come back as zeros", key.c_str());
         return;
     }
-    _fseeki64(fp, int64_t(at), SEEK_SET);
+    SeekRead(fp, at);
     std::fread(dst, 1, n, fp);
     std::fclose(fp);
 }
@@ -285,12 +301,12 @@ void LogUnmatched() {
     if (fs::exists(assets / "default.xbe", ec)) {
         for (auto& e : fs::directory_iterator(assets, ec)) {
             if (!e.is_regular_file(ec) || !EndsWithNoCase(e.path().extension().string(), ".rcf")) continue;
-            auto fp = std::shared_ptr<FILE>(_wfopen(e.path().c_str(), L"rb"), [](FILE* f) { if (f) std::fclose(f); });
+            auto fp = std::shared_ptr<FILE>(OpenRead(e.path()), [](FILE* f) { if (f) std::fclose(f); });
             if (!fp) continue;
             uint64_t size = fs::file_size(e.path(), ec);
             if (ec) continue;
             ReadFn read = [fp](uint64_t at, void* dst, size_t n) -> size_t {
-                _fseeki64(fp.get(), int64_t(at), SEEK_SET);
+                SeekRead(fp.get(), at);
                 return std::fread(dst, 1, n, fp.get());
             };
             if (auto rcf = ReadRcf(size, read))
