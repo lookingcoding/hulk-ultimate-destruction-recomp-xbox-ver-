@@ -1,8 +1,8 @@
 diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
-index 2b8e732..b8257e6 100644
+index 2b8e732..5117089 100644
 --- a/cmake/XbeRecomp.cmake
 +++ b/cmake/XbeRecomp.cmake
-@@ -88,12 +88,23 @@ if(WIN32)
+@@ -88,12 +88,24 @@ if(WIN32)
          ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
          ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
          ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
@@ -11,7 +11,8 @@ index 2b8e732..b8257e6 100644
 +        ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
 +        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
 +    set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
-+                                PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
++                                PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include"
++                                COMPILE_DEFINITIONS "SDL_TRUE_renamed_true=true;SDL_FALSE_renamed_false=false")
  endif()
  
  file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
@@ -29,7 +30,7 @@ index 2b8e732..b8257e6 100644
  
  # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
  # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
-@@ -109,52 +120,111 @@ function(add_xbe_image target xbe config partitions game_dir)
+@@ -109,52 +121,111 @@ function(add_xbe_image target xbe config partitions game_dir)
          list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
      endforeach()
      file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
