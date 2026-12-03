@@ -1,5 +1,5 @@
 diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
-index 2b8e732..52256b6 100644
+index 2b8e732..b8257e6 100644
 --- a/cmake/XbeRecomp.cmake
 +++ b/cmake/XbeRecomp.cmake
 @@ -88,12 +88,23 @@ if(WIN32)
@@ -29,7 +29,7 @@ index 2b8e732..52256b6 100644
  
  # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
  # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
-@@ -109,51 +120,108 @@ function(add_xbe_image target xbe config partitions game_dir)
+@@ -109,52 +120,111 @@ function(add_xbe_image target xbe config partitions game_dir)
          list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
      endforeach()
      file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
@@ -175,8 +175,13 @@ index 2b8e732..52256b6 100644
 +        endif()
 +    endif()
      # a stamp from an earlier build on the executable's first start would outrank this DLL
-     add_custom_command(TARGET ${target}_code POST_BUILD
-         COMMAND ${CMAKE_COMMAND} -E rm -f ${XBE_COMPILER_DIR}/work/${target}/built.txt)
+-    add_custom_command(TARGET ${target}_code POST_BUILD
+-        COMMAND ${CMAKE_COMMAND} -E rm -f ${XBE_COMPILER_DIR}/work/${target}/built.txt)
++    if(TARGET ${target}_code)
++        add_custom_command(TARGET ${target}_code POST_BUILD
++            COMMAND ${CMAKE_COMMAND} -E rm -f ${XBE_COMPILER_DIR}/work/${target}/built.txt)
++    endif()
+ endfunction()
 diff --git a/runtime/app/app.h b/runtime/app/app.h
 index c00d20a..5534803 100644
 --- a/runtime/app/app.h
