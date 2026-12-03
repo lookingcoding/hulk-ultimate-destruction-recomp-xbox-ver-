@@ -1,9 +1,5 @@
 // Isolated mouse math, keyboard lifecycle and real settings persistence. Never creates a window.
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#endif
+#include "common/win32_compat.h"
 #include <cmath>
 #include <cstdio>
 #include <limits>
