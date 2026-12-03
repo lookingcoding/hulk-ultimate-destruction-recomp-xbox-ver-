@@ -952,7 +952,7 @@ index 9e9e338..55b9e97 100644
 +}
 +#endif
 diff --git a/runtime/app/settings.cpp b/runtime/app/settings.cpp
-index d69c4e6..18acf73 100644
+index d69c4e6..747b867 100644
 --- a/runtime/app/settings.cpp
 +++ b/runtime/app/settings.cpp
 @@ -1,4 +1,5 @@
@@ -996,6 +996,30 @@ index d69c4e6..18acf73 100644
  }
  
  Mode Output() {
+@@ -141,14 +156,23 @@ Mode CachedOutput() {
+     struct Key {
+         uint32_t width;
+         uint32_t height;
++#ifdef _WIN32
+         HMONITOR monitor;
++#else
++        SDL_DisplayID monitor;
++#endif
+         bool operator==(const Key&) const = default;
+     };
+     static std::mutex lock;
+     static Key key{};
+     static Mode mode{};
+     const Settings& s = Get();
++#ifdef _WIN32
+     Key now{s.width, s.height, MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY)};
++#else
++    auto* win = static_cast<SDL_Window*>(Window());
++    Key now{s.width, s.height, win ? SDL_GetDisplayForWindow(win) : SDL_GetPrimaryDisplay()};
++#endif
+     std::lock_guard<std::mutex> guard(lock);
+     if (!(now == key) || !mode.height) {
+         key = now;
 diff --git a/runtime/app/splash.cpp b/runtime/app/splash.cpp
 index a22aaa0..c057338 100644
 --- a/runtime/app/splash.cpp
