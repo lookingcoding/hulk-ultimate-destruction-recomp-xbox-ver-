@@ -1,5 +1,5 @@
 diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
-index 2b8e732..8e30390 100644
+index 2b8e732..52256b6 100644
 --- a/cmake/XbeRecomp.cmake
 +++ b/cmake/XbeRecomp.cmake
 @@ -88,12 +88,23 @@ if(WIN32)
@@ -29,7 +29,7 @@ index 2b8e732..8e30390 100644
  
  # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
  # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
-@@ -109,17 +120,30 @@ function(add_xbe_image target xbe config partitions game_dir)
+@@ -109,51 +120,108 @@ function(add_xbe_image target xbe config partitions game_dir)
          list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
      endforeach()
      file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
@@ -44,6 +44,11 @@ index 2b8e732..8e30390 100644
 -        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 -        COMMENT "Recompiling ${xbe}"
 -        VERBATIM)
++    set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
++    set(has_xbe FALSE)
++    if(EXISTS ${xbe_file})
++        set(has_xbe TRUE)
++    endif()
 +    if(WIN32)
 +        add_custom_command(
 +            OUTPUT ${GEN}/codegen.stamp
@@ -56,7 +61,7 @@ index 2b8e732..8e30390 100644
 +            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 +            COMMENT "Recompiling ${xbe}"
 +            VERBATIM)
-+    else()
++    elseif(has_xbe)
 +        add_custom_command(
 +            OUTPUT ${GEN}/codegen.stamp
 +            BYPRODUCTS ${GEN_SOURCES} ${GEN}/x86_recomp_shared.h ${GEN}/image_symbols.h ${GEN}/hook_exports.h
@@ -67,12 +72,30 @@ index 2b8e732..8e30390 100644
 +            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 +            COMMENT "Recompiling ${xbe}"
 +            VERBATIM)
++    else()
++        add_custom_command(
++            OUTPUT ${GEN}/codegen.stamp
++            BYPRODUCTS ${GEN}/image_symbols.h ${GEN}/hook_exports.h ${GEN}/code_stubs.cpp
++            COMMAND xbe_recomp config/${config} --xdk ${XBE_SDK_DIR}/xdk --host-headers ${CMAKE_CURRENT_SOURCE_DIR}/src
++            COMMAND ${CMAKE_COMMAND} -E touch ${GEN}/codegen.stamp
++            DEPENDS xbe_recomp ${configs}
++            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
++            COMMENT "Generating host headers for ${config}"
++            VERBATIM)
 +    endif()
      add_custom_target(recompile_${target} DEPENDS ${GEN}/codegen.stamp)
      file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
      # the xbe's SHA-1: the executable checks the game it finds is the release it was made from
-@@ -128,32 +152,55 @@ function(add_xbe_image target xbe config partitions game_dir)
-     file(SHA1 ${xbe_file} xbe_sha1)
+-    set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
+-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${xbe_file})
+-    file(SHA1 ${xbe_file} xbe_sha1)
++    if(has_xbe)
++        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${xbe_file})
++        file(SHA1 ${xbe_file} xbe_sha1)
++    else()
++        file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} _sha_line REGEX "^sha1 *=")
++        string(REGEX MATCH "[0-9a-fA-F]+" xbe_sha1 "${_sha_line}")
++    endif()
      set(XBE_HASH ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.cpp)
      file(CONFIGURE OUTPUT ${XBE_HASH} CONTENT "extern const char kImageSha1[] = \"${xbe_sha1}\";\n")
 -    add_executable(${target} WIN32 ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH})
@@ -139,21 +162,35 @@ index 2b8e732..8e30390 100644
 -    target_link_libraries(${target}_code PRIVATE ${target})
 -    target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,/noentry,/nodefaultlib,/opt:noicf
 -        -Wl,/def:${GEN}/exports.def)
-+        add_library(${target}_code SHARED ${GEN_SOURCES})
-+        set_target_properties(${target}_code PROPERTIES OUTPUT_NAME ${target} CXX_EXTENSIONS OFF)
-+        set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE)
-+        add_dependencies(${target}_code recompile_${target})
-+        target_include_directories(${target}_code PRIVATE ${XBE_SDK_DIR}/runtime ${GEN})
-+        target_include_directories(${target}_code SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
-+        target_compile_definitions(${target}_code PRIVATE X86_GAME_CODE)
-+        target_compile_options(${target}_code PRIVATE -O2 -fno-strict-aliasing -nostdinc -nostdinc++ -w)
-+        target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,--allow-shlib-undefined)
++        if(has_xbe)
++            add_library(${target}_code SHARED ${GEN_SOURCES})
++            set_target_properties(${target}_code PROPERTIES OUTPUT_NAME ${target} CXX_EXTENSIONS OFF)
++            set_source_files_properties(${GEN_SOURCES} PROPERTIES GENERATED TRUE)
++            add_dependencies(${target}_code recompile_${target})
++            target_include_directories(${target}_code PRIVATE ${XBE_SDK_DIR}/runtime ${GEN})
++            target_include_directories(${target}_code SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
++            target_compile_definitions(${target}_code PRIVATE X86_GAME_CODE)
++            target_compile_options(${target}_code PRIVATE -O2 -fno-strict-aliasing -nostdinc -nostdinc++ -w)
++            target_link_options(${target}_code PRIVATE -fuse-ld=lld -Wl,--allow-shlib-undefined)
++        endif()
 +    endif()
      # a stamp from an earlier build on the executable's first start would outrank this DLL
      add_custom_command(TARGET ${target}_code POST_BUILD
          COMMAND ${CMAKE_COMMAND} -E rm -f ${XBE_COMPILER_DIR}/work/${target}/built.txt)
+diff --git a/runtime/app/app.h b/runtime/app/app.h
+index c00d20a..5534803 100644
+--- a/runtime/app/app.h
++++ b/runtime/app/app.h
+@@ -48,6 +48,7 @@ float RenderScale(uint32_t guest_height);
+ bool Widescreen();
+ 
+ std::filesystem::path ExeDir();
++std::filesystem::path BinDir();
+ // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
+ // image (.iso), which it mounts as D:; false after telling the player what is missing
+ struct GameFiles {
 diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
-index cecc1c9..0d1c3a8 100644
+index cecc1c9..40448cd 100644
 --- a/runtime/app/game_code.cpp
 +++ b/runtime/app/game_code.cpp
 @@ -2,6 +2,7 @@
@@ -164,13 +201,24 @@ index cecc1c9..0d1c3a8 100644
  #ifndef WIN32_LEAN_AND_MEAN
  #define WIN32_LEAN_AND_MEAN
  #endif
-@@ -763,3 +764,33 @@ bool PrepareGameCode(const GameFiles& game) {
+@@ -763,3 +764,206 @@ bool PrepareGameCode(const GameFiles& game) {
  }
  
  }  // namespace app
 +#else
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
 +#include <filesystem>
++#include <fstream>
 +#include <string>
++#include <thread>
++#include <vector>
++
++#include <toml++/toml.hpp>
 +
 +#include "app/app.h"
 +#include "core/log.h"
@@ -182,13 +230,175 @@ index cecc1c9..0d1c3a8 100644
 +
 +namespace app {
 +
-+bool PrepareGameCode(const GameFiles&) {
-+    std::filesystem::path dir = ExeDir();
++namespace {
++
++namespace fs = std::filesystem;
++
++fs::path FindCompilerDir() {
++    std::error_code ec;
++    for (const fs::path& base : {BinDir(), ExeDir(), ExeDir() / "game"}) {
++        if (fs::is_directory(base / "compiler", ec)) return base / "compiler";
++    }
++    return BinDir() / "compiler";
++}
++
++fs::path ConfigFor(const fs::path& compiler, const std::string& xbe, const std::string& exe) {
++    std::error_code ec;
++    for (auto& e : fs::directory_iterator(compiler / "config", ec)) {
++        try {
++            toml::table t = toml::parse_file(e.path().string());
++            std::string library = t["xbe"]["library"].value_or(std::string());
++            if (!library.empty() && library != exe + ".dll") continue;
++            if (fs::path(t["xbe"]["path"].value_or(std::string())).filename() == fs::path(xbe).filename())
++                return e.path();
++        } catch (const toml::parse_error&) {
++        }
++    }
++    return {};
++}
++
++bool RunProcess(const std::vector<std::string>& args) {
++    std::vector<char*> cargs;
++    cargs.reserve(args.size() + 1);
++    for (const auto& a : args) cargs.push_back(const_cast<char*>(a.c_str()));
++    cargs.push_back(nullptr);
++
++    pid_t pid = ::fork();
++    if (pid < 0) return false;
++    if (pid == 0) {
++        ::execvp(cargs[0], cargs.data());
++        ::_exit(127);
++    }
++    int status = 0;
++    while (::waitpid(pid, &status, 0) < 0) {
++        if (errno != EINTR) return false;
++    }
++    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
++}
++
++std::string MakeStamp(const fs::path& bin_exe, const std::vector<uint8_t>& xbe) {
++    struct stat st {};
++    if (::stat(bin_exe.c_str(), &st) != 0) return {};
++    return std::to_string(st.st_size) + " " + std::to_string(st.st_mtime) + " " + Sha1(xbe);
++}
++
++bool BuildSo(const GameFiles& game, const std::string& xbe_name, const std::string& exe, const fs::path& compiler,
++             const fs::path& work, const fs::path& so_out, const std::string& stamp) {
++    fs::path recomp = compiler / "xbe_recomp";
++    fs::path config = ConfigFor(compiler, xbe_name, exe);
++    if (!fs::exists(recomp) || config.empty()) {
++        LOGE("Game code: missing compiler (%s) or config for %s", recomp.string().c_str(), exe.c_str());
++        return false;
++    }
++    std::error_code ec;
++    fs::create_directories(work, ec);
++    fs::create_directories(so_out.parent_path(), ec);
++
++    fs::path xbe_file = work / "game.xbe";
++    {
++        std::ofstream xf(xbe_file, std::ios::binary);
++        xf.write(reinterpret_cast<const char*>(game.xbe.data()), std::streamsize(game.xbe.size()));
++        if (!xf) return false;
++    }
++
++    LOGR("Game code: recompiling %s...", xbe_name.c_str());
++    if (!RunProcess({recomp.string(), config.string(), xbe_file.string(), work.string(), "--xdk",
++                     (compiler / "xdk").string()})) {
++        LOGE("Game code: xbe_recomp failed");
++        return false;
++    }
++
++    std::vector<fs::path> sources;
++    for (auto& e : fs::directory_iterator(work, ec)) {
++        if (!e.is_regular_file()) continue;
++        std::string fn = e.path().filename().string();
++        if (fn == "x86_func_mapping.cpp" ||
++            (fn.rfind("x86_recomp.", 0) == 0 && e.path().extension() == ".cpp")) {
++            sources.push_back(e.path());
++        }
++    }
++    if (sources.empty()) return false;
++
++    std::string cxx = "clang++";
++    if (fs::exists(compiler / "clang++")) cxx = (compiler / "clang++").string();
++    else if (fs::exists(compiler / "clang")) cxx = (compiler / "clang").string();
++
++    std::vector<std::string> objs(sources.size());
++    std::atomic<size_t> next{0};
++    std::atomic<bool> ok{true};
++    unsigned workers = std::max(1u, std::min<unsigned>(8u, std::thread::hardware_concurrency()));
++    std::vector<std::thread> pool;
++    for (unsigned w = 0; w < workers; ++w) {
++        pool.emplace_back([&] {
++            for (;;) {
++                size_t i = next.fetch_add(1);
++                if (i >= sources.size() || !ok.load()) break;
++                fs::path obj = sources[i];
++                obj.replace_extension(".o");
++                objs[i] = obj.string();
++                if (fs::exists(obj, ec) && fs::last_write_time(obj, ec) >= fs::last_write_time(sources[i], ec))
++                    continue;
++                if (!RunProcess({cxx, "-std=c++20", "-O2", "-fPIC", "-fno-strict-aliasing", "-nostdinc",
++                                 "-nostdinc++", "-w", "-DX86_GAME_CODE", "-I" + (compiler / "include").string(),
++                                 "-isystem", (compiler / "include/freestanding").string(), "-I" + work.string(), "-c",
++                                 sources[i].string(), "-o", objs[i]})) {
++                    ok.store(false);
++                    break;
++                }
++            }
++        });
++    }
++    for (auto& t : pool) t.join();
++    if (!ok.load()) {
++        LOGE("Game code: clang++ compilation failed");
++        return false;
++    }
++
++    std::vector<std::string> link_cmd{cxx, "-shared", "-fuse-ld=lld", "-Wl,--allow-shlib-undefined", "-o",
++                                      so_out.string()};
++    link_cmd.insert(link_cmd.end(), objs.begin(), objs.end());
++    if (!RunProcess(link_cmd)) {
++        LOGE("Game code: linking %s failed", so_out.string().c_str());
++        return false;
++    }
++    if (!stamp.empty()) {
++        std::ofstream sf(work / "built.txt");
++        sf << stamp << "\n";
++    }
++    return true;
++}
++
++}  // namespace
++
++bool PrepareGameCode(const GameFiles& game) {
 +    for (const auto& [xbe, exe] : kGame.images) {
 +        if (xbe != IMAGE_XBE) continue;
-+        std::filesystem::path so = dir / ("lib" + std::string(exe) + ".so");
-+        if (!std::filesystem::exists(so)) so = dir / (std::string(exe) + ".so");
-+        if (std::filesystem::exists(so) && dispatch::Load(so)) return true;
++        // 1. Prebuilt .so beside the binary (local dev build)
++        fs::path prebuilt = BinDir() / ("lib" + exe + ".so");
++        if (fs::exists(prebuilt) && dispatch::Load(prebuilt)) return true;
++
++        // 2. Writable .so beside the AppImage / working folder
++        fs::path base = ExeDir();
++        fs::path so = base / "game" / ("lib" + exe + ".so");
++        fs::path work = base / "game" / "work" / exe;
++        fs::path bin_exe = BinDir() / exe;
++        std::string stamp = MakeStamp(bin_exe, game.xbe);
++        bool current = false;
++        if (fs::exists(so) && !stamp.empty()) {
++            std::ifstream sf(work / "built.txt");
++            std::string line;
++            current = std::getline(sf, line) && line == stamp;
++        }
++        if (current && dispatch::Load(so)) return true;
++
++        if (kGame.background_test && kGame.background_test()) {
++            LOGE("test fixture: prebuilt game .so required; aborting without compiling");
++            return false;
++        }
++
++        fs::path compiler = FindCompilerDir();
++        if (!BuildSo(game, xbe, exe, compiler, work, so, stamp)) return false;
++        if (dispatch::Load(so)) return true;
 +        LOGE("Game code: failed to load %s", so.string().c_str());
 +        return false;
 +    }
@@ -284,7 +494,7 @@ index bf8e3b9..f8a1b6e 100644
 +}  // namespace app
 +#endif
 diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
-index 9e9e338..6179c8e 100644
+index 9e9e338..67d8e22 100644
 --- a/runtime/app/main.cpp
 +++ b/runtime/app/main.cpp
 @@ -1,4 +1,5 @@
@@ -316,7 +526,16 @@ index 9e9e338..6179c8e 100644
              if (wp) ApplyNow();
              ShowWindow(hwnd, SW_SHOW);
              SetForegroundWindow(hwnd);
-@@ -307,7 +305,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -230,6 +228,8 @@ std::filesystem::path ExeDir() {
+     return std::filesystem::path(p).parent_path();
+ }
+ 
++std::filesystem::path BinDir() { return ExeDir(); }
++
+ int Instance() {
+     static const int n = [] {
+         const wchar_t* p = std::wcsstr(GetCommandLineW(), L"--instance");
+@@ -307,7 +307,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
      logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
      app::Load();
      if (app::kGame.init) app::kGame.init();
@@ -324,7 +543,7 @@ index 9e9e338..6179c8e 100644
      if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
      else app::LogSystem();
  
-@@ -315,8 +312,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -315,8 +314,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
      if (!app::FindGame(game)) return 1;
      if (!app::PrepareGameCode(game)) return 1;
  
@@ -334,7 +553,7 @@ index 9e9e338..6179c8e 100644
  
      WNDCLASSEXW wc{sizeof(wc)};
      wc.style = CS_HREDRAW | CS_VREDRAW;
-@@ -334,18 +330,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -334,18 +332,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
      // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
      if (handover) {
          app::ApplyNow();
@@ -354,7 +573,7 @@ index 9e9e338..6179c8e 100644
      ImGui_ImplWin32_Init(app::g_hwnd);
  
      input::Init();
-@@ -355,7 +349,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -355,7 +351,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
          SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());
      if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), (app::ExeDir() / hdd).string())) {
          app::RequireDisplay(false);
@@ -363,7 +582,7 @@ index 9e9e338..6179c8e 100644
          MessageBoxW(app::g_hwnd, L"The game failed to start, see the log in the logs folder.", app::kGame.short_title,
                      MB_ICONERROR);
          return 1;
-@@ -371,3 +365,350 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -371,3 +367,360 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
      logx::Flush();
      kernel::Shutdown(0);
  }
@@ -507,7 +726,7 @@ index 9e9e338..6179c8e 100644
 +
 +}  // namespace
 +
-+std::filesystem::path ExeDir() {
++std::filesystem::path BinDir() {
 +    char buf[PATH_MAX] = {};
 +    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
 +    if (len > 0) {
@@ -515,6 +734,16 @@ index 9e9e338..6179c8e 100644
 +        return std::filesystem::path(buf).parent_path();
 +    }
 +    return std::filesystem::current_path();
++}
++
++std::filesystem::path ExeDir() {
++    if (const char* appimage = std::getenv("APPIMAGE"); appimage && *appimage) {
++        std::error_code ec;
++        auto p = std::filesystem::weakly_canonical(std::filesystem::path(appimage), ec);
++        if (ec) p = std::filesystem::absolute(std::filesystem::path(appimage), ec);
++        if (!ec && p.has_parent_path()) return p.parent_path();
++    }
++    return BinDir();
 +}
 +
 +int Instance() { return g_instance; }
@@ -1976,3 +2205,143 @@ index dadfc8e..60a44f1 100644
      std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
      for (auto& [k, v] : unimpl_) stats += F("unimplemented %s %zu\n", k.c_str(), v);
      WriteIfChanged(out_ / "x86_recomp_stats.txt", stats);
+diff --git a/tools/recomp/main.cpp b/tools/recomp/main.cpp
+index e44391b..4a4a5dd 100644
+--- a/tools/recomp/main.cpp
++++ b/tools/recomp/main.cpp
+@@ -1,11 +1,13 @@
+ #include <toml++/toml.hpp>
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <optional>
++#include <set>
+ 
+ #include "analysis.h"
+ #include "codegen.h"
+@@ -192,17 +194,106 @@ static bool CheckOverrides(const Analysis& an) {
+     return ok;
+ }
+ 
++static void WriteFileIfChanged(const fs::path& path, const std::string& text) {
++    std::ifstream in(path, std::ios::binary);
++    if (in) {
++        std::string cur((std::istreambuf_iterator<char>(in)), {});
++        if (cur == text) return;
++    }
++    fs::create_directories(path.parent_path());
++    std::ofstream out(path, std::ios::binary);
++    out.write(text.data(), std::streamsize(text.size()));
++}
++
++static bool IsHex8(const std::string& s, size_t pos) {
++    if (pos + 8 > s.size()) return false;
++    for (size_t i = 0; i < 8; ++i)
++        if (!std::isxdigit(static_cast<unsigned char>(s[pos + i]))) return false;
++    if (pos + 8 < s.size() && std::isalnum(static_cast<unsigned char>(s[pos + 8]))) return false;
++    return true;
++}
++
++static bool EmitHostHeaders(const Config& cfg, const fs::path& out_dir, const fs::path& src_dir) {
++    char buf[256];
++    std::string syms = "#pragma once\n";
++    std::snprintf(buf, sizeof(buf), "#define IMAGE_XBE \"%s\"\n", fs::path(cfg.xbe_path).filename().string().c_str());
++    syms += buf;
++    std::set<std::string> stub_names;
++    uint32_t absent_idx = 0;
++    for (const auto& [name, va] : cfg.symbols) {
++        uint32_t a = va ? va : 0xFFFF0000u + absent_idx++;
++        std::snprintf(buf, sizeof(buf), "#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), a, name.c_str(), va ? 1 : 0);
++        syms += buf;
++        std::snprintf(buf, sizeof(buf), "sub_%08X", a);
++        stub_names.insert(buf);
++    }
++    for (const auto& [name, va] : cfg.data) {
++        std::snprintf(buf, sizeof(buf), "#define SYM_%s %08X\n#define HAS_%s %d\n", name.c_str(), va, name.c_str(), va ? 1 : 0);
++        syms += buf;
++    }
++    for (const auto& [name, v] : cfg.layout) {
++        std::snprintf(buf, sizeof(buf), "#define XDK_%s 0x%X\n", name.c_str(), v);
++        syms += buf;
++    }
++    if (!cfg.abi.empty()) {
++        syms += "#define IMAGE_ABI(X)";
++        for (const auto& [name, locs] : cfg.abi) {
++            syms += " \\\n\tX(" + name;
++            for (const auto& l : locs) syms += ", " + l;
++            syms += ")";
++        }
++        syms += "\n";
++    }
++    WriteFileIfChanged(out_dir / "image_symbols.h", syms);
++    WriteFileIfChanged(out_dir / "hook_exports.h", "#pragma once\n");
++
++    std::error_code ec;
++    for (const auto& e : fs::recursive_directory_iterator(src_dir, ec)) {
++        if (!e.is_regular_file()) continue;
++        auto ext = e.path().extension().string();
++        if (ext != ".cpp" && ext != ".h" && ext != ".hpp") continue;
++        std::ifstream f(e.path(), std::ios::binary);
++        std::string content((std::istreambuf_iterator<char>(f)), {});
++        for (size_t pos = 0; (pos = content.find("sub_", pos)) != std::string::npos; pos += 4) {
++            if (IsHex8(content, pos + 4)) stub_names.insert(content.substr(pos, 12));
++        }
++        for (size_t pos = 0; (pos = content.find("TRACE_TRUCK_PHASE(", pos)) != std::string::npos; pos += 18) {
++            if (IsHex8(content, pos + 18)) stub_names.insert("sub_" + content.substr(pos + 18, 8));
++        }
++    }
++
++    std::string stubs = "#ifndef _WIN32\n#include \"cpu/x86_ops.h\"\nextern \"C\" {\n"
++                        "struct X86CodeImport { const char* name; void** ptr; };\n";
++    std::string table = "extern \"C\" const X86CodeImport X86CodeImports[] = {\n";
++    for (const std::string& name : stub_names) {
++        stubs += "static void (*__ptr_" + name + ")(X86Context&, uint8_t*) = nullptr;\n";
++        stubs += "void __imp__" + name + "(X86Context& __restrict ctx, uint8_t* base) { __ptr_" + name + "(ctx, base); }\n";
++        stubs += "__attribute__((weak)) void " + name + "(X86Context& __restrict ctx, uint8_t* base) { __ptr_" + name + "(ctx, base); }\n";
++        table += "    {\"__imp__" + name + "\", reinterpret_cast<void**>(&__ptr_" + name + ")},\n";
++    }
++    stubs += table + "    {nullptr, nullptr}\n};\n}\n#endif\n";
++    WriteFileIfChanged(out_dir / "code_stubs.cpp", stubs);
++    return true;
++}
++
+ int main(int argc, char** argv) {
+     std::vector<std::string> args;
+     fs::path xdk_dir;
++    fs::path host_src_dir;
+     bool usage = false;
+     for (int i = 1; i < argc; i++) {
+-        if (std::strcmp(argv[i], "--xdk")) args.push_back(argv[i]);
+-        else if (++i < argc) xdk_dir = argv[i];
+-        else usage = true;
++        if (!std::strcmp(argv[i], "--xdk")) {
++            if (++i < argc) xdk_dir = argv[i];
++            else usage = true;
++        } else if (!std::strcmp(argv[i], "--host-headers")) {
++            if (++i < argc) host_src_dir = argv[i];
++            else usage = true;
++        } else {
++            args.push_back(argv[i]);
++        }
+     }
+     if (args.empty() || usage) {
+-        std::fprintf(stderr, "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>]\n");
++        std::fprintf(stderr, "usage: xbe_recomp <config.toml> [xbe override] [out override] [--xdk <SDK xdk folder>] [--host-headers <src dir>]\n");
+         return 1;
+     }
+     Config cfg;
+@@ -218,6 +309,10 @@ int main(int argc, char** argv) {
+             return 1;
+         }
+     fs::path root = cfg_path.parent_path().parent_path();  // the config sits in <game>/config
++    if (!host_src_dir.empty()) {
++        fs::path out_dir = args.size() > 1 ? fs::path(args[1]) : root / cfg.out_dir;
++        return EmitHostHeaders(cfg, out_dir, host_src_dir) ? 0 : 1;
++    }
+     fs::path xbe_path = args.size() > 1 ? fs::path(args[1]) : root / cfg.xbe_path;
+     fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
+ 

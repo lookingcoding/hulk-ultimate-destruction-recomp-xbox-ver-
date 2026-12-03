@@ -97,8 +97,10 @@ void RunMatchingRelease() {
     if (assets.empty()) return;
     const Release* r = FirstRelease(assets);
     if (!r || std::string(r->sha1) == kImageSha1) return;
-    fs::path exe = app::ExeDir() / r->exe;
     std::error_code ec;
+    fs::path exe = app::ExeDir() / "game" / r->exe;
+    if (!fs::is_regular_file(exe, ec)) exe = app::BinDir() / r->exe;
+    if (!fs::is_regular_file(exe, ec)) exe = app::ExeDir() / r->exe;
     if (!fs::is_regular_file(exe, ec)) return;  // the runtime offers to start the game anyway
 
 #ifdef _WIN32

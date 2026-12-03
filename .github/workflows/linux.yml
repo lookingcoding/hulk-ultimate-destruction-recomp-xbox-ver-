@@ -63,7 +63,8 @@ jobs:
       - name: Build
         run: >
           cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target
-          hulk_loader hulk_modtool xbe_recomp xbe_symbols
+          hulk_loader hulk_modtool xbe_recomp xbe_symbols compiler_files
+          HulkRecompiled HulkRecompiledUSA
           hulk_simulation_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
           hulk_cheat_tests hulk_native_screen_tests hulk_hint_eu_tests hulk_hint_usa_tests
           hulk_input_tests hulk_input_usa_tests hulk_mouse_tests hulk_bindings_tests
@@ -72,16 +73,20 @@ jobs:
       - name: Test
         run: ctest --test-dir "$BUILD_DIR" --output-on-failure
 
-      # The AppDir and AppImage: loader, mod tool, desktop entry, icon, and AppRun.
-      # Player-supplied game/assets go beside the AppImage or in game/ at runtime.
+      # The AppDir and AppImage: loader, mod tool, native game executables, compiler folder, desktop entry, PNG icon, and AppRun.
       - name: Package AppImage
         run: |
           appdir="$BUILD_DIR/AppDir"
           install -Dm755 "$BUILD_DIR/Hulk Recompiled" "$appdir/usr/bin/Hulk Recompiled"
           install -Dm755 "$BUILD_DIR/Hulk Mod Tool" "$appdir/usr/bin/Hulk Mod Tool"
+          install -Dm755 "$BUILD_DIR/HulkRecompiled" "$appdir/usr/bin/game/HulkRecompiled"
+          install -Dm755 "$BUILD_DIR/HulkRecompiledUSA" "$appdir/usr/bin/game/HulkRecompiledUSA"
+          mkdir -p "$appdir/usr/bin/game/compiler"
+          cp -r "$BUILD_DIR/compiler/"* "$appdir/usr/bin/game/compiler/"
+          rm -rf "$appdir/usr/bin/game/compiler/work"
           cat > "$appdir/AppRun" <<'EOF'
           #!/bin/sh
-          # The loader finds game/ and assets/ beside the executable through /proc/self/exe; it needs no environment.
+          # The loader checks beside APPIMAGE first for external overrides, else uses the bundled game/ inside APPDIR.
           exec "${APPDIR}/usr/bin/Hulk Recompiled" "$@"
           EOF
           chmod +x "$appdir/AppRun"
@@ -95,18 +100,43 @@ jobs:
           Categories=Game;ActionGame;
           Terminal=false
           EOF
-          cat > "$appdir/hulk-recompiled.svg" <<'EOF'
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-            <rect width="128" height="128" rx="20" fill="#1b3a1a"/>
-            <text x="64" y="84" font-family="sans-serif" font-size="72" font-weight="bold" text-anchor="middle" fill="#6ee755">H</text>
-          </svg>
-          EOF
-          cp "$appdir/hulk-recompiled.svg" "$appdir/.DirIcon"
+          python3 - "$appdir/hulk-recompiled.png" <<'PY'
+          import struct, sys, zlib
+          w = h = 256
+          raw = bytearray()
+          for y in range(h):
+              raw.append(0)
+              for x in range(w):
+                  border = x < 16 or x >= w - 16 or y < 16 or y >= h - 16
+                  h_bar = (64 <= x < 96 or 160 <= x < 192) and (56 <= y < 200)
+                  h_mid = (96 <= x < 160) and (114 <= y < 142)
+                  if h_bar or h_mid:
+                      raw += b"\x6e\xe7\x55\xff"
+                  elif border:
+                      raw += b"\x2d\x6a\x2b\xff"
+                  else:
+                      raw += b"\x1b\x3a\x1a\xff"
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
+          with open(sys.argv[1], "wb") as f:
+              f.write(png)
+          PY
+          cp "$appdir/hulk-recompiled.png" "$appdir/.DirIcon"
           curl -fsSL -o "$BUILD_DIR/appimagetool" \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x "$BUILD_DIR/appimagetool"
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$BUILD_DIR/appimagetool" "$appdir" \
             "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage"
+          chmod +x "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage"
+          # Smoke-test launching from an unrelated directory: loader must find bundled game/HulkRecompiled (not "The game folder is missing files").
+          smoke_out="$(cd /tmp && APPIMAGE_EXTRACT_AND_RUN=1 "$OLDPWD/$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage" 2>&1 || true)"
+          echo "$smoke_out"
+          if echo "$smoke_out" | grep -q "The game folder is missing files"; then
+            echo "ERROR: loader failed to find bundled game/HulkRecompiled"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

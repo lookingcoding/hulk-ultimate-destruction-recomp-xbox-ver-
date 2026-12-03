@@ -134,24 +134,27 @@ if(NOT GAME_PARTITIONS)
     set(GAME_PARTITIONS 8)
 endif()
 
-# The recompiled image, its shared library and the assets beside them (built when assets/default.xbe is present).
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/default.xbe)
+# The recompiled image, its shared library and the assets beside them.
+# On Linux CI without assets/default.xbe, add_xbe_image still builds the host executable + compiler headers.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/default.xbe OR NOT WIN32)
     # target name = GAME_EXE in build.bat, xbe = GAME_XBE
     add_xbe_image(HulkRecompiled default.xbe game.toml ${GAME_PARTITIONS} game)
-    # The runtime rebuilds a DLL/.so older than its host. Relink after host-only changes too,
-    # even when the linker leaves the unchanged export import-library timestamp alone.
-    set_property(TARGET HulkRecompiled_code APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:HulkRecompiled>)
+    if(TARGET HulkRecompiled_code)
+        set_property(TARGET HulkRecompiled_code APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:HulkRecompiled>)
+    endif()
 
     # The North American release (USA, Asia) is another build of the game: its own config and hooks at its own
-    # addresses (src/common/addresses.h), built when that disc's default.xbe is in assets/usa
+    # addresses (src/common/addresses.h), built when that disc's default.xbe is in assets/usa (or on Linux host builds)
     set(HULK_TARGETS HulkRecompiled)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/usa/default.xbe AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/game_usa.toml)
+    if((EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/assets/usa/default.xbe OR NOT WIN32) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/config/game_usa.toml)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS config/game_usa.toml)
         file(STRINGS config/game_usa.toml USA_PARTITIONS REGEX "^partitions *=")
         string(REGEX MATCH "[0-9]+" USA_PARTITIONS "${USA_PARTITIONS}")
         add_xbe_image(HulkRecompiledUSA usa/default.xbe game_usa.toml ${USA_PARTITIONS} game_usa)
         target_compile_definitions(HulkRecompiledUSA PRIVATE HULK_USA=1)
-        set_property(TARGET HulkRecompiledUSA_code APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:HulkRecompiledUSA>)
+        if(TARGET HulkRecompiledUSA_code)
+            set_property(TARGET HulkRecompiledUSA_code APPEND PROPERTY LINK_DEPENDS $<TARGET_FILE:HulkRecompiledUSA>)
+        endif()
         list(APPEND HULK_TARGETS HulkRecompiledUSA)
     endif()
 

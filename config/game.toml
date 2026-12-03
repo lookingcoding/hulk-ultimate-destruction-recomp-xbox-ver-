@@ -2,6 +2,7 @@
 
 [xbe]
 path = "assets/default.xbe"
+sha1 = "8e4f5b90c59f10ffb8094862f7f6e6a7a7d76fd0"
 title = 0x56550039
 entry = 0x20AAC6
 xdk = 5849

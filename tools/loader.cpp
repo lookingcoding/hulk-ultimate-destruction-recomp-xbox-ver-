@@ -81,6 +81,18 @@ std::string ExeDir() {
     return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
 }
 
+std::string AppImageDir() {
+    const char* appimage = std::getenv("APPIMAGE");
+    if (!appimage || !*appimage) return {};
+    std::string path = appimage;
+    if (char* resolved = ::realpath(appimage, nullptr)) {
+        path = resolved;
+        std::free(resolved);
+    }
+    size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+
 // A dialog on the player's desktop when zenity or xmessage is installed, stderr otherwise (a terminal, a Steam log or
 // journalctl). The launcher has no window of its own to show one in.
 void Report(const std::string& text) {
@@ -109,11 +121,22 @@ void Report(const std::string& text) {
 
 int main(int argc, char** argv) {
     std::string dir = ExeDir();
+    std::string appimage_dir = AppImageDir();
 
-    // game/ in a release; beside the loader in the build output
-    std::string game = dir + "/game";
-    if (!IsFile(game + "/HulkRecompiled")) game = dir;
-    std::string exe = game + "/HulkRecompiled";
+    // External game/ beside the outer APPIMAGE file overrides the bundled game/ inside APPDIR.
+    std::string game;
+    std::string exe;
+    if (!appimage_dir.empty() && IsFile(appimage_dir + "/game/HulkRecompiled")) {
+        game = appimage_dir + "/game";
+        exe = game + "/HulkRecompiled";
+    } else if (IsFile(dir + "/game/HulkRecompiled")) {
+        game = dir + "/game";
+        exe = game + "/HulkRecompiled";
+    } else {
+        game = dir;
+        exe = game + "/HulkRecompiled";
+    }
+    std::string work_dir = appimage_dir.empty() ? game : appimage_dir;
 
     if (!IsFile(exe)) {
         Report("The game folder is missing files. Extract the whole download again, then start the game.");
@@ -138,7 +161,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (pid == 0) {
-        if (::chdir(game.c_str()) == 0) ::execv(exe.c_str(), cargs.data());
+        if (::chdir(work_dir.c_str()) == 0) ::execv(exe.c_str(), cargs.data());
         ::_exit(127);
     }
     int status = 0;
