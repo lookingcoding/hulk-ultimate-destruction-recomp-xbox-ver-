@@ -63,16 +63,18 @@ jobs:
       - name: Build
         run: >
           cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target
-          hulk_loader hulk_modtool
+          hulk_loader hulk_modtool xbe_recomp xbe_symbols
           hulk_simulation_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
           hulk_cheat_tests hulk_native_screen_tests hulk_hint_eu_tests hulk_hint_usa_tests
+          hulk_input_tests hulk_input_usa_tests hulk_mouse_tests hulk_bindings_tests
+          hulk_controls_tests hulk_controls_usa_tests
 
       - name: Test
         run: ctest --test-dir "$BUILD_DIR" --output-on-failure
 
-      # The AppDir an AppImage is built from: the loader in usr/bin and an AppRun that starts it. game/, assets/ and
-      # the icon come from the player's download and the packaging step of Stage 2.
-      - name: Prepare the AppDir
+      # The AppDir and AppImage: loader, mod tool, desktop entry, icon, and AppRun.
+      # Player-supplied game/assets go beside the AppImage or in game/ at runtime.
+      - name: Package AppImage
         run: |
           appdir="$BUILD_DIR/AppDir"
           install -Dm755 "$BUILD_DIR/Hulk Recompiled" "$appdir/usr/bin/Hulk Recompiled"
@@ -83,6 +85,28 @@ jobs:
           exec "${APPDIR}/usr/bin/Hulk Recompiled" "$@"
           EOF
           chmod +x "$appdir/AppRun"
+          cat > "$appdir/hulk-recompiled.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Hulk Recompiled
+          Comment=The Incredible Hulk: Ultimate Destruction (Xbox Recompiled)
+          Exec=Hulk Recompiled
+          Icon=hulk-recompiled
+          Categories=Game;ActionGame;
+          Terminal=false
+          EOF
+          cat > "$appdir/hulk-recompiled.svg" <<'EOF'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+            <rect width="128" height="128" rx="20" fill="#1b3a1a"/>
+            <text x="64" y="84" font-family="sans-serif" font-size="72" font-weight="bold" text-anchor="middle" fill="#6ee755">H</text>
+          </svg>
+          EOF
+          cp "$appdir/hulk-recompiled.svg" "$appdir/.DirIcon"
+          curl -fsSL -o "$BUILD_DIR/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$BUILD_DIR/appimagetool"
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$BUILD_DIR/appimagetool" "$appdir" \
+            "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -90,5 +114,6 @@ jobs:
           path: |
             ${{ env.BUILD_DIR }}/Hulk Recompiled
             ${{ env.BUILD_DIR }}/Hulk Mod Tool
+            ${{ env.BUILD_DIR }}/Hulk_Recompiled-x86_64.AppImage
             ${{ env.BUILD_DIR }}/AppDir
           if-no-files-found: error

@@ -1,7 +1,82 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#else
+using HWND = void*;
+using UINT = unsigned int;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+struct POINT { int x = 0, y = 0; };
+struct RECT { int left = 0, top = 0, right = 0, bottom = 0; };
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
+#ifndef LOWORD
+#define LOWORD(l) ((uint16_t)(uintptr_t(l) & 0xFFFF))
+#endif
+#ifndef HIWORD
+#define HIWORD(l) ((uint16_t)((uintptr_t(l) >> 16) & 0xFFFF))
+#endif
+#ifndef GET_X_LPARAM
+#define GET_X_LPARAM(lp) ((int)(int16_t)LOWORD(lp))
+#endif
+#ifndef GET_Y_LPARAM
+#define GET_Y_LPARAM(lp) ((int)(int16_t)HIWORD(lp))
+#endif
+#ifndef GET_WHEEL_DELTA_WPARAM
+#define GET_WHEEL_DELTA_WPARAM(wp) ((int16_t)HIWORD(wp))
+#endif
+#ifndef WHEEL_DELTA
+#define WHEEL_DELTA 120
+#endif
+#ifndef WM_APP
+#define WM_APP 0x8000
+#endif
+#ifndef WM_SETFOCUS
+#define WM_SETFOCUS 0x0007
+#define WM_KILLFOCUS 0x0008
+#define WM_ACTIVATE 0x0006
+#define WM_ACTIVATEAPP 0x001C
+#define WM_SETCURSOR 0x0020
+#define WM_INPUT 0x00FF
+#define WM_KEYDOWN 0x0100
+#define WM_KEYUP 0x0101
+#define WM_SYSKEYDOWN 0x0104
+#define WM_SYSKEYUP 0x0105
+#define WM_MOUSEMOVE 0x0200
+#define WM_LBUTTONDOWN 0x0201
+#define WM_LBUTTONUP 0x0202
+#define WM_LBUTTONDBLCLK 0x0203
+#define WM_RBUTTONDOWN 0x0204
+#define WM_RBUTTONUP 0x0205
+#define WM_RBUTTONDBLCLK 0x0206
+#define WM_MBUTTONDOWN 0x0207
+#define WM_MBUTTONUP 0x0208
+#define WM_MBUTTONDBLCLK 0x0209
+#define WM_MOUSEWHEEL 0x020A
+#define WM_XBUTTONDOWN 0x020B
+#define WM_XBUTTONUP 0x020C
+#define WM_XBUTTONDBLCLK 0x020D
+#define WM_MOUSEHWHEEL 0x020E
+#define WA_INACTIVE 0
+#define HTCLIENT 1
+#define XBUTTON1 0x0001
+#define XBUTTON2 0x0002
+#define VK_LBUTTON 0x01
+#define VK_RBUTTON 0x02
+#define VK_MBUTTON 0x04
+#define VK_XBUTTON1 0x05
+#define VK_XBUTTON2 0x06
+#define VK_SHIFT 0x10
+#define VK_LSHIFT 0xA0
+#define VK_RSHIFT 0xA1
+#endif
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -183,12 +258,18 @@ bool Down(unsigned key) { return keys[key].load(std::memory_order_relaxed); }
 
 bool ReadGuestU32(const uint8_t* base, uint32_t va, uint32_t& out) {
     if (!base || va < 0x00010000u || va > 0xDFFFFFFCu) return false;
+#ifdef _WIN32
     __try {
         std::memcpy(&out, base + va, sizeof(uint32_t));
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    if (!mem::IsCommitted(va)) return false;
+    std::memcpy(&out, base + va, sizeof(uint32_t));
+    return true;
+#endif
 }
 
 bool IsInMenuState() {
@@ -337,6 +418,7 @@ void SetMenuTarget(Slot slot, bool press) {
 }
 
 bool CenterCursorInWindow(HWND hwnd, POINT& center_client) {
+#ifdef _WIN32
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
     RECT rc{};
     if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return false;
@@ -352,6 +434,11 @@ bool CenterCursorInWindow(HWND hwnd, POINT& center_client) {
     ClipCursor(&clip_rc);
     SetCursorPos(center_screen.x, center_screen.y);
     return true;
+#else
+    (void)hwnd;
+    (void)center_client;
+    return false;
+#endif
 }
 
 void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
@@ -377,10 +464,12 @@ void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
 
     switch (target_mode) {
         case CursorMode::GameplayLock: {
+#ifdef _WIN32
             if (hwnd && IsWindow(hwnd)) {
                 while (ShowCursor(FALSE) >= 0) {}
                 SetCursor(nullptr);
             }
+#endif
             std::lock_guard lock(mouse_mutex);
             dpad_steps.Reset();
             menu_target = MenuTarget{};
@@ -398,6 +487,7 @@ void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
             break;
         }
         case CursorMode::MenuHidden: {
+#ifdef _WIN32
             if (hwnd && IsWindow(hwnd)) {
                 ClipCursor(nullptr);
                 while (ShowCursor(FALSE) >= 0) {}
@@ -405,6 +495,7 @@ void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
             } else {
                 ClipCursor(nullptr);
             }
+#endif
             std::lock_guard lock(mouse_mutex);
             dpad_steps.Reset();
             menu_target = MenuTarget{};
@@ -415,6 +506,7 @@ void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
             break;
         }
         case CursorMode::Visible: {
+#ifdef _WIN32
             if (hwnd && IsWindow(hwnd)) {
                 ClipCursor(nullptr);
                 while (ShowCursor(TRUE) < 0) {}
@@ -422,6 +514,7 @@ void ApplyCursorVisibilityOnWindowThread(HWND hwnd, bool in_menu) {
             } else {
                 ClipCursor(nullptr);
             }
+#endif
             std::lock_guard lock(mouse_mutex);
             mouse_look.Reset();
             has_cursor_pos = false;
@@ -466,6 +559,7 @@ bool GetMouseSmoothing() { return mouse_smoothing.load(std::memory_order_relaxed
 void SetGameWindow(void* hwnd) {
     HWND w = static_cast<HWND>(hwnd);
     game_hwnd.store(w, std::memory_order_relaxed);
+#ifdef _WIN32
     if (w && IsWindow(w) && !raw_input_registered.load(std::memory_order_relaxed)) {
         RAWINPUTDEVICE rid{};
         rid.usUsagePage = 0x01;  // Generic Desktop Controls
@@ -477,6 +571,26 @@ void SetGameWindow(void* hwnd) {
         std::lock_guard lock(mouse_mutex);
         mouse_look.SetRawInputAvailable(registered);
     }
+#else
+    raw_input_registered.store(true, std::memory_order_relaxed);
+    std::lock_guard lock(mouse_mutex);
+    mouse_look.SetRawInputAvailable(true);
+#endif
+}
+
+void SetClientSize(int width, int height);
+static std::atomic<int> client_width{640};
+static std::atomic<int> client_height{480};
+
+void SetClientSize(int width, int height) {
+    if (width > 0) client_width.store(width, std::memory_order_relaxed);
+    if (height > 0) client_height.store(height, std::memory_order_relaxed);
+}
+
+void AddRawMouseDelta(int dx, int dy) {
+    if (!window_focused.load(std::memory_order_relaxed) || IsInMenuState()) return;
+    std::lock_guard lock(mouse_mutex);
+    mouse_look.AddRaw(dx, dy);
 }
 
 void SetMenuModeForTest(int mode) {
@@ -491,12 +605,16 @@ bool IsCursorHiddenForTest() {
 void SetGamepadDetected(bool detected) {
     const bool prev = gamepad_detected.exchange(detected, std::memory_order_relaxed);
     if (prev != detected) {
+#ifdef _WIN32
         HWND hwnd = game_hwnd.load(std::memory_order_relaxed);
         if (hwnd && IsWindow(hwnd)) {
             PostMessageW(hwnd, kSyncCursorMsg, static_cast<WPARAM>(IsInMenuState() ? 1 : 0), 0);
         } else {
             ApplyCursorVisibilityOnWindowThread(nullptr, IsInMenuState());
         }
+#else
+        ApplyCursorVisibilityOnWindowThread(nullptr, IsInMenuState());
+#endif
     }
 }
 
@@ -611,6 +729,7 @@ bool KeyboardMessage(void* hwnd_ptr, uint32_t message, uintptr_t wp, intptr_t lp
         if (!window_focused.load(std::memory_order_relaxed) || in_menu) {
             return false;
         }
+#ifdef _WIN32
         RAWINPUT raw{};
         UINT size = sizeof(raw);
         const UINT bytes = GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
@@ -619,11 +738,17 @@ bool KeyboardMessage(void* hwnd_ptr, uint32_t message, uintptr_t wp, intptr_t lp
             std::lock_guard lock(mouse_mutex);
             mouse_look.AddRaw(raw.data.mouse.lLastX, raw.data.mouse.lLastY);
         }
+#else
+        std::lock_guard lock(mouse_mutex);
+        mouse_look.AddRaw(static_cast<int>(static_cast<intptr_t>(wp)), static_cast<int>(lp));
+#endif
         return false;
     }
 
     // Determine window client dimensions
-    int client_w = 640, client_h = 480;
+    int client_w = client_width.load(std::memory_order_relaxed);
+    int client_h = client_height.load(std::memory_order_relaxed);
+#ifdef _WIN32
     if (hwnd && IsWindow(hwnd)) {
         RECT rc{};
         if (GetClientRect(hwnd, &rc)) {
@@ -631,6 +756,7 @@ bool KeyboardMessage(void* hwnd_ptr, uint32_t message, uintptr_t wp, intptr_t lp
             if (rc.bottom > rc.top) client_h = rc.bottom - rc.top;
         }
     }
+#endif
 
     switch (message) {
         case WM_LBUTTONDOWN:
@@ -725,9 +851,13 @@ void KeyboardPad(int port, input::Pad& pad) {
     const bool controls_open = ControlsCapturing();
     if (controls_were_open.exchange(controls_open) != controls_open) {
         Clear();
+#ifdef _WIN32
         if (HWND hwnd = game_hwnd.load(std::memory_order_relaxed); hwnd && IsWindow(hwnd))
             PostMessageW(hwnd, kSyncCursorMsg, IsInMenuState() ? 1 : 0, 0);
         else ApplyCursorVisibilityOnWindowThread(nullptr, IsInMenuState());
+#else
+        ApplyCursorVisibilityOnWindowThread(nullptr, IsInMenuState());
+#endif
     }
     if (controls_open) {
         Clear();
@@ -739,9 +869,13 @@ void KeyboardPad(int port, input::Pad& pad) {
     const bool in_menu = IsInMenuState();
     const int menu_flag = in_menu ? 1 : 0;
     if (last_polled_menu_state.exchange(menu_flag, std::memory_order_relaxed) != menu_flag) {
+#ifdef _WIN32
         if (HWND hwnd = game_hwnd.load(std::memory_order_relaxed); hwnd && IsWindow(hwnd)) {
             PostMessageW(hwnd, kSyncCursorMsg, static_cast<WPARAM>(menu_flag), 0);
         }
+#else
+        ApplyCursorVisibilityOnWindowThread(nullptr, in_menu);
+#endif
     }
 
     {
