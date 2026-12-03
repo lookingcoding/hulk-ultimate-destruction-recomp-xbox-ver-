@@ -195,7 +195,7 @@ index c00d20a..5534803 100644
  // image (.iso), which it mounts as D:; false after telling the player what is missing
  struct GameFiles {
 diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
-index cecc1c9..40448cd 100644
+index cecc1c9..945bbed 100644
 --- a/runtime/app/game_code.cpp
 +++ b/runtime/app/game_code.cpp
 @@ -2,6 +2,7 @@
@@ -206,7 +206,7 @@ index cecc1c9..40448cd 100644
  #ifndef WIN32_LEAN_AND_MEAN
  #define WIN32_LEAN_AND_MEAN
  #endif
-@@ -763,3 +764,206 @@ bool PrepareGameCode(const GameFiles& game) {
+@@ -763,3 +764,207 @@ bool PrepareGameCode(const GameFiles& game) {
  }
  
  }  // namespace app
@@ -376,8 +376,9 @@ index cecc1c9..40448cd 100644
 +}  // namespace
 +
 +bool PrepareGameCode(const GameFiles& game) {
-+    for (const auto& [xbe, exe] : kGame.images) {
-+        if (xbe != IMAGE_XBE) continue;
++    for (const auto& [xbe, exe_cstr] : kGame.images) {
++        if (std::string_view(xbe) != IMAGE_XBE) continue;
++        std::string exe(exe_cstr);
 +        // 1. Prebuilt .so beside the binary (local dev build)
 +        fs::path prebuilt = BinDir() / ("lib" + exe + ".so");
 +        if (fs::exists(prebuilt) && dispatch::Load(prebuilt)) return true;
@@ -499,7 +500,7 @@ index bf8e3b9..f8a1b6e 100644
 +}  // namespace app
 +#endif
 diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
-index 9e9e338..67d8e22 100644
+index 9e9e338..55b9e97 100644
 --- a/runtime/app/main.cpp
 +++ b/runtime/app/main.cpp
 @@ -1,4 +1,5 @@
@@ -587,7 +588,7 @@ index 9e9e338..67d8e22 100644
          MessageBoxW(app::g_hwnd, L"The game failed to start, see the log in the logs folder.", app::kGame.short_title,
                      MB_ICONERROR);
          return 1;
-@@ -371,3 +367,360 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+@@ -371,3 +367,362 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
      logx::Flush();
      kernel::Shutdown(0);
  }
@@ -804,10 +805,11 @@ index 9e9e338..67d8e22 100644
 +    }
 +    logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
 +    app::Load();
++    if (app::kGame.init) app::kGame.init();
 +    app::LogSystem();
 +
-+    app::GameFiles game = app::FindGame();
-+    if (game.xbe.empty()) {
++    app::GameFiles game;
++    if (!app::FindGame(game) || game.xbe.empty()) {
 +        std::fprintf(stderr, "%s: game files not found in assets/\n", app::Narrow(app::kGame.short_title).c_str());
 +        return 1;
 +    }
@@ -883,7 +885,8 @@ index 9e9e338..67d8e22 100644
 +                ImGui_ImplSDL3_ProcessEvent(&ev);
 +            }
 +            auto send = [&](uint32_t msg, uintptr_t wp, intptr_t lp) {
-+                if (app::kGame.on_message) app::kGame.on_message(app::g_window, msg, wp, lp);
++                intptr_t res = 0;
++                if (app::kGame.message) app::kGame.message(app::g_window, msg, wp, lp, &res);
 +            };
 +            switch (ev.type) {
 +                case SDL_EVENT_QUIT:
@@ -1324,7 +1327,7 @@ index 0000000..8284da5
 +#endif
 diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
 new file mode 100644
-index 0000000..f1b144b
+index 0000000..efe034e
 --- /dev/null
 +++ b/runtime/gpu/gl_backend.cpp
 @@ -0,0 +1,688 @@
@@ -1881,12 +1884,12 @@ index 0000000..f1b144b
 +            gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
 +        }
 +
-+        if (app::kGame.on_overlay) {
++        if (app::kGame.ui) {
 +            std::lock_guard lock(app::UiLock());
 +            ImGui_ImplOpenGL3_NewFrame();
 +            ImGui_ImplSDL3_NewFrame();
 +            ImGui::NewFrame();
-+            app::kGame.on_overlay();
++            app::kGame.ui(60.0);
 +            ImGui::Render();
 +            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 +        }
