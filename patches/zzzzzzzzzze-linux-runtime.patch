@@ -2211,6 +2211,23 @@ index d9e7f6c..098cea6 100644
          if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
      }
      g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
+diff --git a/runtime/xdk/xnet.cpp b/runtime/xdk/xnet.cpp
+index 484ada8..fd6abf7 100644
+--- a/runtime/xdk/xnet.cpp
++++ b/runtime/xdk/xnet.cpp
+@@ -8,6 +8,7 @@
+ // that have reached it. With one peer (co-op) a LAN address in an XNADDR, which only means something on its
+ // owner's LAN, stands for the peer's public one: the join address on the client, the address its packets come
+ // from on the host. Ports a NAT rewrote are answered on the port the peer's packets came from.
++#ifdef _WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+@@ -775,3 +776,4 @@ HLE_STDCALL(WSACancelOverlappedIO, 1) {
+     }
+     return 0;
+ }
++#endif
 diff --git a/tools/recomp/codegen_emit.cpp b/tools/recomp/codegen_emit.cpp
 index dadfc8e..60a44f1 100644
 --- a/tools/recomp/codegen_emit.cpp
