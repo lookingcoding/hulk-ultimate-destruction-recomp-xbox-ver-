@@ -458,7 +458,11 @@ void Unload() {
     for (Plugin& plugin : g_plugins) {
         if (plugin.dead) continue;
         if (plugin.info->OnUnload) CallUnload(plugin.info->OnUnload);
+#ifdef _WIN32
         FreeLibrary(plugin.module);
+#else
+        dlclose(plugin.module);
+#endif
         plugin.module = nullptr;
     }
     g_plugins.clear();
