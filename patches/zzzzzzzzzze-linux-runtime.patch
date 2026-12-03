@@ -1351,10 +1351,10 @@ index 0000000..8284da5
 +#endif
 diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
 new file mode 100644
-index 0000000..efe034e
+index 0000000..f963bca
 --- /dev/null
 +++ b/runtime/gpu/gl_backend.cpp
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,690 @@
 +// OpenGL 3.3 Core renderer for non-Windows hosts (Linux / SDL3).
 +#ifndef _WIN32
 +
@@ -1580,8 +1580,9 @@ index 0000000..efe034e
 +    }
 +}
 +
-+GLenum BlendFactor(uint32_t d3d) {
-+    switch (d3d) {
++GLenum BlendFactor(uint32_t v) {
++    if (v >= 0x300) return GLenum(v);  // NV2A uses GL blend constants directly
++    switch (v) {
 +        case 1: return GL_ZERO;
 +        case 2: return GL_ONE;
 +        case 3: return GL_SRC_COLOR;
@@ -1596,8 +1597,9 @@ index 0000000..efe034e
 +    }
 +}
 +
-+GLenum CmpFunc(uint32_t d3d) {
-+    switch (d3d) {
++GLenum CmpFunc(uint32_t v) {
++    if (v >= 0x200) return GLenum(v);  // NV2A uses GL compare constants directly
++    switch (v) {
 +        case 1: return GL_NEVER;
 +        case 2: return GL_LESS;
 +        case 3: return GL_EQUAL;
@@ -1813,16 +1815,16 @@ index 0000000..efe034e
 +        // Depth
 +        if (s.rs[kRsZEnable]) {
 +            glEnable(GL_DEPTH_TEST);
-+            glDepthFunc(CmpFunc(s.rs[kRsZFunc]));
++            glDepthFunc(CmpFunc(s.simple[kMZFunc / 4]));
 +        } else {
 +            glDisable(GL_DEPTH_TEST);
 +        }
-+        glDepthMask(s.rs[kRsZWriteEnable] ? GL_TRUE : GL_FALSE);
++        glDepthMask(s.simple[kMZWriteEnable / 4] ? GL_TRUE : GL_FALSE);
 +
 +        // Blend
-+        if (s.rs[kRsAlphaBlendEnable]) {
++        if (s.simple[kMBlendEnable / 4]) {
 +            glEnable(GL_BLEND);
-+            glBlendFunc(BlendFactor(s.rs[kRsSrcBlend]), BlendFactor(s.rs[kRsDestBlend]));
++            glBlendFunc(BlendFactor(s.simple[kMSrcBlend / 4]), BlendFactor(s.simple[kMDestBlend / 4]));
 +        } else {
 +            glDisable(GL_BLEND);
 +        }
@@ -1846,8 +1848,8 @@ index 0000000..efe034e
 +        float vp[4] = {float(s.viewport.x), float(s.viewport.y), float(s.viewport.w), float(s.viewport.h)};
 +        gl_.Uniform4fv(u_viewport_, 1, vp);
 +        gl_.Uniform1i(u_pretrans_, as.pretransformed ? 1 : 0);
-+        gl_.Uniform1i(u_alpha_test_, s.rs[kRsAlphaTestEnable] ? 1 : 0);
-+        gl_.Uniform1f(u_alpha_ref_, (s.rs[kRsAlphaRef] & 0xFF) / 255.0f);
++        gl_.Uniform1i(u_alpha_test_, s.simple[kMAlphaTestEnable / 4] ? 1 : 0);
++        gl_.Uniform1f(u_alpha_ref_, (s.simple[kMAlphaRef / 4] & 0xFF) / 255.0f);
 +
 +        GLuint tex0 = s.textures[0] ? EnsureTexture(s.textures[0], s.palettes[0], s.tss[0]) : 0;
 +        gl_.ActiveTexture(GL_TEXTURE0);
