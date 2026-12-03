@@ -17,7 +17,10 @@ bool StepCameraDistance(int steps) { zoom_steps += steps; return true; }
 void NoteSettingChanged() {}
 }
 static uint8_t* guest_base = nullptr;
-namespace mem { uint8_t* Base() { return guest_base; } }
+namespace mem {
+uint8_t* Base() { return guest_base; }
+bool IsCommitted(uint32_t) { return guest_base != nullptr; }
+}
 
 static bool Check(bool value, const char* message) {
     if (!value) std::fprintf(stderr, "%s\n", message);

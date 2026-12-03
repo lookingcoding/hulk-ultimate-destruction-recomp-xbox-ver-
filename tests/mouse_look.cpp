@@ -12,7 +12,10 @@
 #include "core/input.h"
 #include "core/log.h"
 
-namespace mem { uint8_t* Base() { return nullptr; } }
+namespace mem {
+uint8_t* Base() { return nullptr; }
+bool IsCommitted(uint32_t) { return false; }
+}
 namespace hulk {
 void ReplayPad(int, input::Pad&) {}
 void NoteSettingChanged() {}
