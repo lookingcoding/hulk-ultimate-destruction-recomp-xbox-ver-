@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <thread>
 
+using UINT = unsigned int;
 using WPARAM = uintptr_t;
 using LPARAM = intptr_t;
 
