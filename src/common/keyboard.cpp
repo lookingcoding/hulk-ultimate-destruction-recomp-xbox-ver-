@@ -4,8 +4,10 @@
 #include <windows.h>
 #include <windowsx.h>
 #else
+#include <cstdint>
 using HWND = void*;
 using UINT = unsigned int;
+using BOOL = int;
 using WPARAM = uintptr_t;
 using LPARAM = intptr_t;
 struct POINT { int x = 0, y = 0; };
@@ -651,11 +653,15 @@ bool KeyboardMessage(void* hwnd_ptr, uint32_t message, uintptr_t wp, intptr_t lp
 
     if (message == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
         if (cursor_hidden.load(std::memory_order_relaxed)) {
+#ifdef _WIN32
             if (hwnd && IsWindow(hwnd)) SetCursor(nullptr);
+#endif
             if (result) *result = 1;
             return true;
         }
+#ifdef _WIN32
         if (hwnd && IsWindow(hwnd)) SetCursor(LoadCursor(nullptr, IDC_ARROW));
+#endif
         if (result) *result = 1;
         return true;
     }
