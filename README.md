@@ -147,6 +147,13 @@ Keyboard and mouse input is mapped to player 1 alongside any connected Xbox/Play
    play.bat
    ```
 
+### Android (arm64-v8a, scaffold)
+
+`android/` holds the Android build: SDL3's activity and the port's native library. The recompiled game is not linked
+into it yet, and the scaffold builds and runs on its own (a cleared frame and a platform log) so the remaining port
+work can be reviewed one piece at a time. See [android/README.md](android/README.md) for the APK build (Gradle + NDK)
+and the list of blockers.
+
 ---
 
 ## License & Credits

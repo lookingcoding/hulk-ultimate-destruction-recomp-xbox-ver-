@@ -1,0 +1,121 @@
+# The Android (arm64-v8a) build scaffold: SDL3's activity and the native library it loads.
+#
+# The recompiled game is not linked into this build yet, so this workflow proves the scaffold compiles, links and
+# exports the entry point SDLActivity needs, and it assembles a debug APK around it. android/README.md has the design
+# and the list of what the port still needs before the game itself runs on a device.
+#
+# Both paths were run by hand before this workflow was added: the NDK-only native build, and `gradle assembleDebug`
+# with Gradle 8.12 / AGP 8.7.3, which produced an arm64-v8a APK carrying libmain.so and libSDL3.so.
+name: Android
+
+on:
+  push:
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the build folder, outside the repository: the runner's workspace is fine and keeps the checkout clean
+  HULK_ANDROID_OUT: ${{ github.workspace }}/.android-build
+
+jobs:
+  native:
+    name: Native library, arm64-v8a (NDK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # ubuntu-latest ships an NDK with the Android SDK: android/tools/build-native.sh reads ANDROID_NDK_LATEST_HOME
+      # (or ANDROID_NDK_HOME, or $ANDROID_HOME/ndk/<newest>). Only a runner without one installs it here.
+      - name: Use the preinstalled Android NDK
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            echo "No preinstalled NDK; installing ndk;27.2.12479018"
+            yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
+            ndk="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+            echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          fi
+          echo "NDK: $ndk ($(grep -i revision "$ndk/source.properties" | head -1))"
+
+      # The SDL3 Android archive is downloaded (pinned release asset, SHA-256 checked) and extracted to a plain prefix,
+      # then the library is configured and built for arm64-v8a with the NDK toolchain file: no Gradle in this path.
+      - name: Build libmain.so
+        run: ./android/tools/build-native.sh
+
+      # SDLActivity loads libmain.so by name and calls SDL_main: a library without that export cannot start a game
+      - name: Check the exported entry point
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          readelf=$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
+          lib="$HULK_ANDROID_OUT/build/libmain.so"
+          "$readelf" --dyn-syms "$lib" | grep -E ' SDL_main$'
+          "$readelf" -d "$lib" | grep -E 'NEEDED'   # libSDL3.so, libGLESv2.so, liblog.so
+          "$readelf" -h "$lib" | grep -E 'Class|Machine'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hulk-android-arm64-v8a-libmain
+          path: ${{ env.HULK_ANDROID_OUT }}/build/libmain.so
+          if-no-files-found: error
+
+      # what this job proves, and what the game itself still needs, on the run's own summary
+      - name: Summarise
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## Android scaffold: native library
+
+          Built `libmain.so` for `arm64-v8a` (API 29 floor) with the NDK toolchain file and the official SDL3 3.4.16
+          Android archive, and checked that it exports `SDL_main` for `org.libsdl.app.SDLActivity`.
+
+          The recompiled game is **not** in this library yet. Blocking work, in the order the port needs it (the details
+          and file references are in `android/README.md`):
+
+          1. The SDK's renderer is desktop OpenGL 3.3 (`runtime/gpu/gl_backend.cpp`) and is an approximation renderer
+             that never reads the title's shaders: Android needs a GL ES 3.x path **and** a GLSL emitter beside the HLSL
+             one (`runtime/gpu/shaders.cpp`).
+          2. The Xbox's DXT textures go up as `GL_COMPRESSED_RGBA_S3TC_DXT*_EXT`, which mobile GPUs do not expose: a CPU
+             BC1/2/3 -> RGBA8 decoder in `runtime/gpu/texture.cpp` comes first.
+          3. The render thread has no GL context on its worker (`CreateThreadedBackend()`/`runtime/gpu/render_thread.cpp`
+             never calls `SDL_GL_MakeCurrent`): fatal on Android.
+          4. The image's code library has to ship as a `.so` in `lib/arm64-v8a` and load through the existing `dlopen`
+             path; on-device compilation is dead under API 29+.
+          5. Audio through SDL's device (`runtime/audio/sdl_audio.cpp`), game files and saves from external/app storage,
+             the ImGui GL ES loader, and touch input for the port's own bindings page.
+          EOF
+
+  apk:
+    name: Debug APK (Gradle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # no gradle-wrapper.jar is committed: the wrapper properties pin Gradle 8.12, and this installs that same version
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.12"
+
+      - name: Assemble the debug APK
+        run: gradle -p android assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hulk-android-arm64-v8a-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

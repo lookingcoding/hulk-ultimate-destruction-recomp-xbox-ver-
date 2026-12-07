@@ -3,3 +3,5 @@
 
 # Patch context lines intentionally contain a single space.
 *.patch text eol=lf -whitespace
+# Shell scripts run on Linux (CI) and in Git Bash: keep LF in the working copy too.
+*.sh text eol=lf

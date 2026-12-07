@@ -1,0 +1,7 @@
+# Gradle and the Android SDK's own output. The SDL3 archive is fetched, never committed (app/build.gradle.kts).
+.gradle/
+build/
+local.properties
+.cxx/
+.kotlin/
+app/libs/*.aar
