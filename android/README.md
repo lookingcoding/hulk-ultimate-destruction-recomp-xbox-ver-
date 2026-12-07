@@ -20,8 +20,52 @@ testable, and keeps the remaining work where it can be reviewed instead of hidde
 | `app/src/main/cpp/android_main.cpp` | `SDL_main`: the Android counterpart of the SDK's `runtime/app/main.cpp` host |
 | `tools/build-native.sh` | builds `libmain.so` with the NDK alone (what `.github/workflows/android.yml` runs) |
 
-`sdk/` is not involved: none of the Android build reads it, so the SDK patches, the Windows build and the Linux CI are
-untouched by this folder.
+This project never compiles or links `sdk/`: the Windows build and the Linux CI are untouched by it. What the port does
+add to the SDK are two patches under `patches/`, applied to `sdk/` by `tools/Build.ps1` in name order, the way the Linux
+ones already are:
+
+| Patch | What it adds |
+| --- | --- |
+| `zzzzzzzzzzzf-android-game-code-loader.patch` | `runtime/app/game_code.cpp`'s Android path: `dlopen`s the recompiled image from the APK as a prebuilt library instead of running clang, lld and `xbe_recomp` on the device |
+| `zzzzzzzzzzzg-android-storage-paths.patch` | `runtime/app/main.cpp`'s `ExeDir()`/`BinDir()`: the APK's native library folder and the app's own storage instead of `/proc/self/exe` |
+
+## Where the game's code comes from
+
+Android 10 (API 29) and later refuse `exec` and `dlopen` of a file the app wrote itself, so the recompiled image cannot
+be built on the device: `clang`, `lld` and `xbe_recomp` cannot run there, and a library they produced could not be
+loaded if they did. It is built on a PC instead — the desktop build already produces exactly that — and packaged into
+the APK:
+
+| | |
+| --- | --- |
+| file | `app/src/main/jniLibs/arm64-v8a/libHulkRecompiled.so`, or `libHulkRecompiledUSA.so` for the North American release |
+| found by | `dlopen("libHulkRecompiled.so", RTLD_NOW \| RTLD_GLOBAL)`, which searches the APK's native library folder; no path is involved |
+| must export | `X86FuncMappings`, `X86Continuations`, `X86CodeBase`, `X86CodeEnd`, `X86EntryPoint` — what `runtime/cpu/dispatch.cpp` binds |
+| name checked against | `GameInfo::images` (`src/common/game_info.cpp`), so an APK for one release does not load the other's library |
+
+`jniLibs/` is git-ignored: the library is the per-disc recompiled image, not source. Without it the APK still builds
+and starts, and `runtime/app/game_code.cpp` logs one error naming the library it looked for and where it belongs.
+
+## Where the game's files go
+
+`runtime/app/main.cpp`'s Android path takes both roots from SDL, which reads them from the activity's `Context`:
+
+| | `ExeDir()` — what the game reads and writes | `BinDir()` — the libraries |
+| --- | --- | --- |
+| source | `SDL_GetAndroidExternalStoragePath()`, i.e. `getExternalFilesDir()`; `getFilesDir()` when no external storage is mounted | the APK's native library folder, found with `dladdr` on this library |
+| on a device | `/sdcard/Android/data/org.hulkrecompiled/files/` | `/data/app/…/org.hulkrecompiled/lib/arm64/` |
+
+The folders beside the executable on a desktop therefore sit under that external folder on a device:
+
+| Desktop | Android |
+| --- | --- |
+| `assets/` (the disc image, or `default.xbe` with its folders) | `Android/data/org.hulkrecompiled/files/assets/` |
+| `settings.toml` | `…/files/settings.toml` |
+| `logs/` | `…/files/logs/` |
+| `hdd/` (saves) | `…/files/hdd/` |
+
+`assets/` is created on first start, so there is somewhere to copy the disc image to with a file manager. Nothing asks
+for a storage permission: an app's own storage needs none.
 
 ## SDL3
 
@@ -69,7 +113,9 @@ ANDROID_NDK_HOME=/path/to/ndk ./android/tools/build-native.sh   # PYTHON=python 
 
 It downloads the SDL3 archive (or takes `SDL3_AAR`), extracts it to a plain prefix with the archive's own
 `__main__.py`, then configures `app/src/main/cpp` with the NDK toolchain file for `arm64-v8a`/`android-29` and checks the
-result exports `SDL_main`. Output lands in `android/build/native/` (`libmain.so` beside its CMake cache).
+result exports `SDL_main`. When a game library is in `jniLibs/arm64-v8a`, it also checks that it is arm64 and exports
+the five tables the loader binds, so a library built for the wrong ABI or from a different generator fails here rather
+than on a device. Output lands in `android/build/native/` (`libmain.so` beside its CMake cache).
 
 The same configure by hand (`SDL3_DIR` and the package root-path mode are what the NDK toolchain needs: its
 `CMAKE_FIND_ROOT_PATH` otherwise hides a prefix outside the sysroot):
@@ -103,19 +149,23 @@ backend (2026-12-07) is the source of the specifics below.
 3. **The render thread's GL context.** `runtime/xdk/d3d8.cpp` builds the backend through `CreateThreadedBackend()` by
    default and `runtime/gpu/render_thread.cpp` never calls `SDL_GL_MakeCurrent`, so draws run on a worker thread with no
    current context. That is survivable on the desktop and fatal on Android.
-4. **The image's code library as a `.so`.** Linux already `dlopen`s the per-image library by name
-   (`runtime/cpu/dispatch.cpp`); on Android that library has to be packaged into the APK's `lib/arm64-v8a` (or unpacked
-   from the APK) and loaded with the same table lookups. On-device compilation of the image is not an option: API 29+
-   forbids `exec`/`dlopen` of `app_data_file`, and `runtime/app/game_code.cpp` drives a host clang/lld.
+4. **A library to load.** The loader is in (`zzzzzzzzzzzf-android-game-code-loader.patch`): the name, the exported
+   tables and the error when the library is missing are settled. What is still missing is something that *produces* the
+   arm64 library (`-target aarch64-linux-android29 -fPIC -shared -Wl,-z,max-page-size=16384`) and drops it into
+   `jniLibs/`, which needs the desktop build's generated sources and a disc.
 5. **Audio.** `runtime/audio/sdl_audio.cpp` already asks SDL for the device instead of XAudio2; Android needs the
    device's preferred rate/channels and a much shorter buffer, and AAudio's default backend left alone.
-6. **Where the game files live.** The desktop host finds `assets/` beside the executable and mounts a disc image as
-   `D:`. Android has no such path: the game's files come from storage (`SDL_GetAndroidExternalStoragePath()` or a
-   document-tree import), and the `hdd` save folder goes beside them.
+6. **The game files themselves.** The paths are settled (`zzzzzzzzzzzg-android-storage-paths.patch`): the desktop's
+   `assets/`, `settings.toml`, `logs/` and `hdd/` sit under the app's external storage on a device. The *import* is not:
+   today the disc image is copied there with a file manager, and SAF (`ACTION_OPEN_DOCUMENT` → a `ParcelFileDescriptor`
+   that `kernel::Disc` takes) is the friendlier path.
 7. **The frontend's ImGui backend.** The port's native Dolly menus draw through ImGui with `imgui_impl_opengl3`; the GL
    ES 3.0 loader replaces its desktop path. The menus themselves stay the game's own, as required.
 8. **Input mapping.** The bindings page already maps pad buttons; Android adds touch (the port's own on-screen controls,
    not a Java UI) and the back gesture, which SDL forwards as a key event.
+9. **The host itself.** `runtime/app/main.cpp`'s SDL path still asks for a desktop GL 3.3 core context and runs its
+   message loop from `main()`; on Android the activity's `SDL_main` (`app/src/main/cpp/android_main.cpp`) has to drive
+   it, with a GL ES context and the lifecycle events (background/foreground, context loss) that a device needs.
 
 Each of those is a separate, reviewable change. `app/src/main/cpp/android_main.cpp` is where the host they replace gets
 called from.

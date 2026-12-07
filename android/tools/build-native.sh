@@ -98,4 +98,25 @@ if [ -n "$readelf" ] && ! "$readelf" --dyn-syms "$lib" | grep -q ' SDL_main$'; t
     exit 1
 fi
 
+# The APK's game code, when one was packaged into it (android/README.md): arm64, and exporting the tables
+# runtime/cpu/dispatch.cpp binds by name. It stays optional — an APK without it builds, starts, and logs the library it
+# looked for — but one that is there and wrong should not reach a device.
+if [ -n "$readelf" ]; then
+    for so in "$android_dir"/app/src/main/jniLibs/arm64-v8a/libHulkRecompiled*.so; do
+        [ -f "$so" ] || continue
+        machine=$("$readelf" -h "$so" | sed -n 's/^ *Machine: *//p')
+        if [ "$machine" != "AArch64" ]; then
+            echo "$so is for $machine, not arm64-v8a" >&2
+            exit 1
+        fi
+        for table in X86FuncMappings X86Continuations X86CodeBase X86CodeEnd X86EntryPoint; do
+            if ! "$readelf" --dyn-syms "$so" | grep -q " $table\$"; then
+                echo "$so exports no $table" >&2
+                exit 1
+            fi
+        done
+        echo "Game code: $(basename "$so") exports the recompiled image's tables"
+    done
+fi
+
 echo "Built $lib"
