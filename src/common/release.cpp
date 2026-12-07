@@ -104,6 +104,11 @@ void RunMatchingRelease() {
     if (!fs::is_regular_file(exe, ec)) return;  // the runtime offers to start the game anyway
 
 #ifdef _WIN32
+    wchar_t self_buf[MAX_PATH];
+    if (GetModuleFileNameW(nullptr, self_buf, MAX_PATH) && fs::equivalent(exe, fs::path(self_buf), ec) && !ec) {
+        LOGW("release: refusing to self-relaunch %ls (kImageSha1=%s)", exe.c_str(), kImageSha1);
+        return;
+    }
     // the same arguments, to the executable built from this game
     std::wstring command = L"\"" + exe.wstring() + L"\"";
     int argc = 0;
@@ -123,6 +128,11 @@ void RunMatchingRelease() {
     LOGI("release: the game in assets is %s's, started it", r->exe);
     ExitProcess(0);
 #else
+    fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec && fs::equivalent(exe, self, ec) && !ec) {
+        LOGW("release: refusing to self-relaunch %s (kImageSha1=%s)", exe.string().c_str(), kImageSha1);
+        return;
+    }
     std::string exe_str = exe.string();
     char* const argv[] = {exe_str.data(), nullptr};
     LOGI("release: the game in assets is %s's, starting it", r->exe);
