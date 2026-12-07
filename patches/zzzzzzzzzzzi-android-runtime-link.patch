@@ -1,0 +1,117 @@
+diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
+--- a/runtime/app/main.cpp
++++ b/runtime/app/main.cpp
+@@ -431,6 +431,7 @@
+         case SDL_SCANCODE_PAUSE: return 0x13;
+         case SDL_SCANCODE_CAPSLOCK: return 0x14;
+         case SDL_SCANCODE_ESCAPE: return 0x1B;
++        case SDL_SCANCODE_AC_BACK: return 0x1B;  // a device's back gesture is Escape for the game's menus
+         case SDL_SCANCODE_SPACE: return 0x20;
+         case SDL_SCANCODE_PAGEUP: return 0x21;
+         case SDL_SCANCODE_PAGEDOWN: return 0x22;
+@@ -587,6 +588,7 @@
+ 
+ int Instance() { return g_instance; }
+ void* Window() { return g_window; }
++void* GlContext() { return g_gl_context; }
+ 
+ std::recursive_mutex& UiLock() {
+     static std::recursive_mutex m;
+@@ -621,7 +623,9 @@
+ 
+ }  // namespace app
+ 
+-int main(int argc, char** argv) {
++// The host loop, entered from the platform's own entry point: main() beside it on a desktop, and the SDL_main
++// org.libsdl.app.SDLActivity calls in app/src/main/cpp/android_main.cpp when this host is built into libmain.so.
++int app::HostMain(int argc, char** argv) {
+     bool relaunched = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--relaunched") == 0) relaunched = true;
+@@ -660,9 +664,17 @@
+         LOGE("SDL_Init failed: %s", SDL_GetError());
+         return 1;
+     }
++#if defined(__ANDROID__)
++    // a device has no desktop GL: the GL ES 3.2 profile is what gpu/gl_backend.cpp needs, and the surface SDLActivity
++    // hands SDL is a GL ES one
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
++#else
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
++#endif
+     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+@@ -692,7 +704,13 @@
+     ImGui::CreateContext();
+     ImGui::GetIO().IniFilename = nullptr;
+     ImGui_ImplSDL3_InitForOpenGL(app::g_window, app::g_gl_context);
++#if defined(__ANDROID__)
++    ImGui_ImplOpenGL3_Init("#version 300 es");
++#else
+     ImGui_ImplOpenGL3_Init("#version 330 core");
++#endif
++    // let go of the context: gpu/gl_backend.cpp binds it on the thread the title runs on (an EGL context is current on
++    // one thread at a time), while a desktop's render thread creates its own
+     SDL_GL_MakeCurrent(app::g_window, nullptr);
+ 
+     input::Init();
+@@ -788,4 +806,9 @@
+     SDL_Quit();
+     return 0;
+ }
++
++#ifndef __ANDROID__
++// a desktop's process entry; Android's is SDL_main in the app's libmain.so, which calls HostMain above
++int main(int argc, char** argv) { return app::HostMain(argc, argv); }
++#endif
+ #endif
+diff --git a/runtime/app/app.h b/runtime/app/app.h
+--- a/runtime/app/app.h
++++ b/runtime/app/app.h
+@@ -49,6 +49,11 @@
+ 
+ std::filesystem::path ExeDir();
+ std::filesystem::path BinDir();
++// The host loop and the window's GL context. A desktop enters the loop from main() in main.cpp; on Android the activity
++// runs it as the SDL_main of libmain.so (app/src/main/cpp/android_main.cpp) and the renderer takes the context over on
++// the thread the title runs on, because an EGL context is current on one thread at a time.
++int HostMain(int argc, char** argv);
++void* GlContext();
+ // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
+ // image (.iso), which it mounts as D:; false after telling the player what is missing
+ struct GameFiles {
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -315,13 +315,21 @@
+         if (!win) return false;
+         SDL_GLContext ctx = SDL_GL_GetCurrentContext();
+         if (!ctx) {
++#if defined(__ANDROID__)
++            // The host made the window's context and let go of it, and the title's thread is where the draws stay
++            // (xdk/d3d8.cpp): an EGL context is current on one thread at a time, so this thread takes that same one
++            // instead of creating a second context the ImGui objects created on the first would not be shared with.
++            ctx = static_cast<SDL_GLContext>(app::GlContext());
++#endif
++            if (!ctx) {
+ #if defined(XBE_GLES)
+-            // Nothing current yet: ask for the ES 3.2 profile instead of a desktop one
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
++                // Nothing current yet: ask for the ES 3.2 profile instead of a desktop one
++                SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
+ #endif
+-            ctx = SDL_GL_CreateContext(win);
++                ctx = SDL_GL_CreateContext(win);
++            }
+         }
+         if (!ctx || !SDL_GL_MakeCurrent(win, ctx)) {
+             LOGE("gl: SDL_GL_MakeCurrent failed: %s", SDL_GetError());

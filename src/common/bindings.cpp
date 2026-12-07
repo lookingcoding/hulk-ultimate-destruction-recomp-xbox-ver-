@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <mutex>
 #include <stdexcept>
 #include <toml++/toml.hpp>
 
@@ -52,7 +53,25 @@ Input GenericModifier(Input code) {
 bool Overlap(Input a, Input b) {
     return a == b || (GenericModifier(a) && GenericModifier(a) == b) || (GenericModifier(b) && GenericModifier(b) == a);
 }
+// The bindings the game polls: one immutable Map, swapped whole so a poll never sees half an edit.
+#if defined(_LIBCPP_VERSION)
+// libc++ has no std::atomic<std::shared_ptr<T>> (MSVC and libstdc++ do): the lock gives the same "a whole map or
+// none", and reads are a handful per frame at most.
+std::mutex current_lock;
+Snapshot current{std::make_shared<const Map>(Defaults())};
+Snapshot Load() {
+    std::lock_guard lock(current_lock);
+    return current;
+}
+void Store(Snapshot next) {
+    std::lock_guard lock(current_lock);
+    current = std::move(next);
+}
+#else
 std::atomic<Snapshot> current{std::make_shared<const Map>(Defaults())};
+Snapshot Load() { return current.load(); }
+void Store(Snapshot next) { current.store(std::move(next)); }
+#endif
 }  // namespace
 const ActionInfo& Info(Action a) { return actions[size_t(a)]; }
 Map Defaults() {
@@ -62,7 +81,7 @@ Map Defaults() {
         {32,1}, {'Q',2}, {46}, {13}, {WheelUp,WheelLeft}, {WheelDown,WheelRight}, {WheelUp}, {WheelDown} }};
     return m;
 }
-Snapshot Get() { return current.load(); }
+Snapshot Get() { return Load(); }
 void Set(Map m) {
     for (auto& list : m.inputs) {
         std::vector<Input> valid;
@@ -72,7 +91,7 @@ void Set(Map m) {
         }
         list = std::move(valid);
     }
-    current.store(std::make_shared<const Map>(std::move(m)));
+    Store(std::make_shared<const Map>(std::move(m)));
 }
 void Reset() { Set(Defaults()); }
 std::string InputName(Input code) {
