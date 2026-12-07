@@ -87,6 +87,9 @@ android {
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
+            // AGP puts CMake's build tree in <module>/.cxx. The workstation keeps build output off the system drive, so
+            // -PandroidNativeBuildDir=/some/where redirects it; unset, AGP's own default stands.
+            (findProperty("androidNativeBuildDir") as String?)?.let { buildStagingDirectory = File(it) }
         }
     }
 
@@ -113,3 +116,60 @@ dependencies {
         implementation(files(fetchSdl3AndroidArchive))
     }
 }
+
+// The APK's native libraries.
+//
+// externalNativeBuild builds libmain.so, which has DT_NEEDED libSDL3.so, and prefab shows CMake where SDL3's package is,
+// but prefab does not package anything: AGP's merge*JniLibFolders only collects jniLibs and the AAR's `jni/` folder. SDL3's
+// archive keeps the library at prefab/modules/SDL3-shared/libs/android.<abi>/libSDL3.so, so AGP never copied it and the
+// APK shipped without libSDL3.so at all. Extract it into a generated jniLibs folder that is part of the main source set,
+// so it is merged and packaged next to libmain.so (lib/arm64-v8a/ in the APK).
+val sdl3JniLibsDir = layout.buildDirectory.dir("generated/sdl3JniLibs")
+val packagedAbis = android.defaultConfig.ndk.abiFilters.toList().ifEmpty { listOf("arm64-v8a") }
+val sdl3AarInput = if (sdl3AarOverride != null) file(sdl3AarOverride) else sdl3AarFile
+
+val extractSdl3JniLibs = tasks.register("extractSdl3JniLibs") {
+    group = "hulk"
+    description = "Extracts SDL3-shared's android libs from the SDL3 archive into build/generated/sdl3JniLibs"
+    if (sdl3AarOverride == null) {
+        dependsOn(fetchSdl3AndroidArchive)
+    }
+    inputs.file(sdl3AarInput)
+    outputs.dir(sdl3JniLibsDir)
+    doLast {
+        val archive = sdl3AarInput
+        if (!archive.isFile) {
+            throw GradleException("SDL3 archive not found: ${archive.absolutePath} (run fetchSdl3AndroidArchive, or pass -Psdl3Aar=<path>)")
+        }
+        val destRoot = sdl3JniLibsDir.get().asFile
+        destRoot.deleteRecursively()
+        // prefab/modules/<module>/libs/android.<abi>/<library>.so is the only place SDL3's prebuilt shared library lives.
+        val sharedLibEntry = Regex("""^prefab/modules/([^/]+)/libs/android\.([^/]+)/([^/]+\.so)$""")
+        val wanted = packagedAbis.toSet()
+        var extracted = 0
+        ZipFile(archive).use { zip ->
+            zip.entries().asSequence().forEach { entry ->
+                val (module, abi, name) = sharedLibEntry.matchEntire(entry.name)?.destructured ?: return@forEach
+                if (module != "SDL3-shared" || abi !in wanted) return@forEach
+                val target = File(destRoot, "$abi/$name")
+                target.parentFile.mkdirs()
+                zip.getInputStream(entry).use { input -> target.outputStream().use { input.copyTo(it) } }
+                logger.lifecycle("sdl3JniLibs: ${entry.name} -> ${target.relativeTo(destRoot)}")
+                extracted++
+            }
+        }
+        if (extracted == 0) {
+            throw GradleException("${archive.name} has no prefab/modules/SDL3-shared/libs/android.<abi>/*.so for ${wanted.joinToString()}")
+        }
+        // libmain.so's DT_NEEDED is libSDL3.so, so a build without it is an APK that dies in System.loadLibrary("main").
+        val missing = wanted.filter { abi -> !File(destRoot, "$abi/libSDL3.so").isFile }
+        if (missing.isNotEmpty()) {
+            throw GradleException("SDL3-shared has no libSDL3.so for ${missing.joinToString()}")
+        }
+    }
+}
+
+// The AAR's prefab library, added to the source set the same way app/src/main/jniLibs would be.
+android.sourceSets["main"].jniLibs.srcDir(extractSdl3JniLibs.map { sdl3JniLibsDir.get().asFile })
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach { dependsOn(extractSdl3JniLibs) }
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(extractSdl3JniLibs) }
