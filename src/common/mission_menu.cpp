@@ -62,9 +62,7 @@ void Choose(X86Context& ctx, const char* name, uint32_t index) {
 }
 
 void SetPage(X86Context& ctx, int value) {
-    const int next = value ? 1 : 0;
-    if (page == next) return;
-    page = next;
+    page = value ? 1 : 0;
     Choose(ctx, kPausePageSelector, uint32_t(page));
 }
 
