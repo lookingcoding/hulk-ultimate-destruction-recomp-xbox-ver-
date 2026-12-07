@@ -1,0 +1,99 @@
+diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
+index 945bbed..7413a0f 100644
+--- a/runtime/app/game_code.cpp
++++ b/runtime/app/game_code.cpp
+@@ -763,6 +763,94 @@ bool PrepareGameCode(const GameFiles& game) {
+     return false;
+ }
+ 
++}  // namespace app
++#elif defined(__ANDROID__)
++// The game's code is a prebuilt library in the APK, not something this host builds: Android 10 (API 29) and later
++// forbid exec and dlopen of a file the app wrote, so neither clang, lld nor xbe_recomp can run on the device and a
++// generated .so could not be loaded if they did. Producing it is a desktop step (android/README.md); here it is only
++// opened and checked, dlopen finding it in the APK's native library folder by name.
++#include <dlfcn.h>
++
++#include <filesystem>
++#include <string>
++#include <vector>
++
++#include "app/app.h"
++#include "core/log.h"
++
++namespace dispatch {
++bool Load(const std::filesystem::path& so);  // cpu/dispatch.cpp
++}
++
++namespace app {
++
++namespace {
++
++// what every recompiled image exports, by the names cpu/dispatch.cpp looks up once the library is open
++constexpr const char* kTables[] = {"X86FuncMappings", "X86Continuations", "X86CodeBase", "X86CodeEnd",
++                                   "X86EntryPoint"};
++
++// this release's library, from GameInfo::images: the executable each image is built into names the library it is
++// packaged as (libHulkRecompiled.so, libHulkRecompiledUSA.so)
++std::vector<std::string> LibraryNames() {
++    std::vector<std::string> names;
++    for (const auto& image : kGame.images) names.push_back("lib" + std::string(image.second) + ".so");
++    if (names.empty()) names.push_back("libHulkRecompiled.so");
++    return names;
++}
++
++// dlopen's reason for a failure is only valid until the next call, so it is copied out
++void* OpenLibrary(const std::string& name, std::string& error) {
++    dlerror();  // clears the one an earlier failed call left
++    if (void* handle = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL)) return handle;
++    const char* why = dlerror();
++    error = why ? why : "dlopen failed";
++    return nullptr;
++}
++
++// the first table the library does not export: it is then not a recompiled image, or one from a different port
++const char* MissingTable(void* handle) {
++    for (const char* table : kTables)
++        if (!dlsym(handle, table)) return table;
++    return nullptr;
++}
++
++}  // namespace
++
++bool PrepareGameCode(const GameFiles& game) {
++    (void)game;  // the recompiled xbe is in the library: nothing is read from, or built out of, the game files here
++    std::string tried;
++    for (const std::string& name : LibraryNames()) {
++        std::string error;
++        void* handle = OpenLibrary(name, error);
++        if (!handle) {
++            LOGR("Game code: %s is not among the APK's native libraries (%s)", name.c_str(), error.c_str());
++            tried += (tried.empty() ? "" : ", ") + name;
++            continue;
++        }
++        if (const char* missing = MissingTable(handle)) {
++            LOGE("Game code: %s exports no %s, so it is not a recompiled image this port can run", name.c_str(),
++                 missing);
++            dlclose(handle);
++            continue;
++        }
++        // dispatch opens the same library (dlopen counts references) and takes its tables and exported functions
++        bool loaded = dispatch::Load(name);
++        dlclose(handle);
++        if (!loaded) {
++            LOGE("Game code: %s loaded but its tables could not be bound", name.c_str());
++            return false;
++        }
++        LOGR("Game code: %s loaded from the APK's native libraries", name.c_str());
++        return true;
++    }
++    const std::string expect = LibraryNames().front();
++    LOGE("Game code: this APK carries no recompiled game library (%s). The arm64 build of the game image has to be "
++         "packaged into the APK as lib/arm64-v8a/%s; see android/README.md.",
++         tried.empty() ? "none tried" : tried.c_str(), expect.c_str());
++    return false;
++}
++
+ }  // namespace app
+ #else
+ #include <sys/stat.h>

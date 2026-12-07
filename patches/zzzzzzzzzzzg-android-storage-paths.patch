@@ -1,0 +1,108 @@
+diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
+index 55b9e97..5bad344 100644
+--- a/runtime/app/main.cpp
++++ b/runtime/app/main.cpp
+@@ -373,6 +373,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+ #include <backends/imgui_impl_sdl3.h>
+ #include <unistd.h>
+ 
++#ifdef __ANDROID__
++#include <dlfcn.h>
++#endif
++
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
+@@ -505,9 +509,58 @@ uint32_t RefreshRate() {
+     return 60;
+ }
+ 
++#ifdef __ANDROID__
++// Android has no executable file to ask for its folder: the app is a library the activity's process loads, so
++// /proc/self/exe is app_process64. The two paths SDL reads from the activity's Context stand in for it, split the way
++// the desktop host splits BinDir from ExeDir: the libraries where the APK unpacks them, everything the game reads or
++// writes under the app's own storage.
++
++// an address in this translation unit, in whichever library the host is built into, for dladdr to map back
++void LibraryAnchor() {}
++
++// the APK's native library folder (.../lib/arm64), where the game's recompiled library is packaged beside this one
++std::filesystem::path LibraryDir() {
++    Dl_info info{};
++    if (dladdr(reinterpret_cast<const void*>(&LibraryAnchor), &info) && info.dli_fname) {
++        std::filesystem::path p(info.dli_fname);
++        // built into a library: .../lib/arm64/libmain.so; app_process64 is the process, not this app
++        if (p.has_parent_path() && p.filename().string().rfind("app_process", 0) != 0) return p.parent_path();
++    }
++    return {};
++}
++
++// getFilesDir(): private to the app, always there, and what a device without external storage falls back to
++const std::filesystem::path& InternalStorage() {
++    static const std::filesystem::path dir = [] {
++        const char* path = SDL_GetAndroidInternalStoragePath();
++        return std::filesystem::path(path && *path ? path : ".");
++    }();
++    return dir;
++}
++
++// getExternalFilesDir(): the app's storage a file manager can reach, which is where the player's copy of the game goes,
++// so it comes first for both what the game reads (assets/, the disc image) and what it writes (settings.toml, logs/,
++// hdd/, the saves)
++const std::filesystem::path& ExternalStorage() {
++    static const std::filesystem::path dir = [] {
++        const char* path = SDL_GetAndroidExternalStoragePath();
++        if (!path || !*path) return InternalStorage();
++        std::filesystem::path p(path);
++        std::error_code ec;
++        std::filesystem::create_directories(p / "assets", ec);  // so the player has where to put the disc image
++        return p;
++    }();
++    return dir;
++}
++#endif
++
+ }  // namespace
+ 
+ std::filesystem::path BinDir() {
++#ifdef __ANDROID__
++    std::filesystem::path dir = LibraryDir();
++    return dir.empty() ? InternalStorage() : dir;
++#else
+     char buf[PATH_MAX] = {};
+     ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+     if (len > 0) {
+@@ -515,9 +568,13 @@ std::filesystem::path BinDir() {
+         return std::filesystem::path(buf).parent_path();
+     }
+     return std::filesystem::current_path();
++#endif
+ }
+ 
+ std::filesystem::path ExeDir() {
++#ifdef __ANDROID__
++    return ExternalStorage();
++#else
+     if (const char* appimage = std::getenv("APPIMAGE"); appimage && *appimage) {
+         std::error_code ec;
+         auto p = std::filesystem::weakly_canonical(std::filesystem::path(appimage), ec);
+@@ -525,6 +582,7 @@ std::filesystem::path ExeDir() {
+         if (!ec && p.has_parent_path()) return p.parent_path();
+     }
+     return BinDir();
++#endif
+ }
+ 
+ int Instance() { return g_instance; }
+@@ -579,6 +637,11 @@ int main(int argc, char** argv) {
+         log.insert(dot == std::string::npos ? log.size() : dot, "_" + std::to_string(app::Instance()));
+     }
+     logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
++#ifdef __ANDROID__
++    // the two storage roots the game runs off on a device, in the log where a bring-up looks for them
++    LOGR("Android: game files in %s, libraries in %s", (app::ExeDir() / "assets").string().c_str(),
++         app::BinDir().string().c_str());
++#endif
+     app::Load();
+     if (app::kGame.init) app::kGame.init();
+     app::LogSystem();

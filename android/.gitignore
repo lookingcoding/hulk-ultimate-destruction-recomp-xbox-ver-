@@ -5,3 +5,5 @@ local.properties
 .cxx/
 .kotlin/
 app/libs/*.aar
+# The recompiled game's library: the per-disc arm64 image, dropped in by hand (android/README.md), not source.
+app/src/main/jniLibs/
