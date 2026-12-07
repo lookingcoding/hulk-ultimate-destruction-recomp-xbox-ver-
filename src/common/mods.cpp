@@ -314,8 +314,11 @@ void LogUnmatched() {
         }
     } else {
         std::vector<fs::path> isos;
-        for (auto& e : fs::directory_iterator(assets, ec))
-            if (e.is_regular_file(ec) && EndsWithNoCase(e.path().extension().string(), ".iso")) isos.push_back(e.path());
+        for (auto& e : fs::directory_iterator(assets, ec)) {
+            std::string ext = e.path().extension().string();
+            if (e.is_regular_file(ec) && (EndsWithNoCase(ext, ".iso") || EndsWithNoCase(ext, ".xiso")))
+                isos.push_back(e.path());
+        }
         std::sort(isos.begin(), isos.end());
         for (const fs::path& iso : isos) {
             auto d = std::make_unique<kernel::Disc>();

@@ -14,6 +14,7 @@ constexpr const char* kPausePageSelector = "pc_mission_page";
 constexpr const char* kMainMissionSelector = "mission_selector";
 
 int page = 0;  // 0 story, 1 free roam: the frontend thread only
+bool syncing = false;  // guards against re-entrant NamedValue callbacks from Choose()
 
 // a widget of the current screen by name, with the guest's stack as it was
 uint32_t Widget(X86Context& ctx, const char* name) {
@@ -61,7 +62,9 @@ void Choose(X86Context& ctx, const char* name, uint32_t index) {
 }
 
 void SetPage(X86Context& ctx, int value) {
-    page = value ? 1 : 0;
+    const int next = value ? 1 : 0;
+    if (page == next) return;
+    page = next;
     Choose(ctx, kPausePageSelector, uint32_t(page));
 }
 
@@ -139,9 +142,12 @@ bool MissionCallback(X86Context& ctx, uint32_t owner) {
             StartSelectedMission(ctx, kPauseMissionSelector);
             return true;
         case kMissionSyncOwner: {
+            if (syncing) return true;
+            syncing = true;
             // the row the player highlighted decides the page the toggle shows
             const int index = Chosen(ctx, kPauseMissionSelector);
             if (index >= 0) SetPage(ctx, index >= int(kStoryMissionCount) ? 1 : 0);
+            syncing = false;
             return true;
         }
         default:
@@ -150,18 +156,23 @@ bool MissionCallback(X86Context& ctx, uint32_t owner) {
 }
 
 bool MissionValue(X86Context& ctx, uint32_t owner, uint32_t value) {
+    if (owner != kMissionPageOwner && owner != kMissionSelectedOwner) return false;
+    if (syncing) return true;
+    struct SyncGuard {
+        bool& flag;
+        ~SyncGuard() { flag = false; }
+    };
+    syncing = true;
+    SyncGuard guard{syncing};
     if (owner == kMissionPageOwner) {
         // Story 35 then Free Roam 40: the toggle moves the list to that page's first row
         SetPage(ctx, int(value));
         Choose(ctx, kPauseMissionSelector, page ? uint32_t(kStoryMissionCount) : 0);
         return true;
     }
-    if (owner == kMissionSelectedOwner) {
-        // the row changed: keep the toggle on the page it belongs to
-        if (value < kMissionCount) SetPage(ctx, value >= kStoryMissionCount ? 1 : 0);
-        return true;
-    }
-    return false;
+    // the row changed: keep the toggle on the page it belongs to
+    if (value < kMissionCount) SetPage(ctx, value >= kStoryMissionCount ? 1 : 0);
+    return true;
 }
 
 }  // namespace hulk

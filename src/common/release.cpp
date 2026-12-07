@@ -78,7 +78,7 @@ const Release* FirstRelease(const fs::path& assets) {
     for (auto& e : fs::directory_iterator(assets, ec)) {
         std::wstring ext = e.path().extension().wstring();
         std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
-        if (ext == L".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
+        if ((ext == L".iso" || ext == L".xiso") && e.is_regular_file(ec)) isos.push_back(e.path());
     }
     std::sort(isos.begin(), isos.end());
     for (const fs::path& iso : isos) {

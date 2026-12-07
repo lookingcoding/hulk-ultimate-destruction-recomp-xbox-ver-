@@ -416,7 +416,7 @@ index cecc1c9..945bbed 100644
 +}  // namespace app
 +#endif
 diff --git a/runtime/app/game_files.cpp b/runtime/app/game_files.cpp
-index 07f2e12..64eef9b 100644
+index 07f2e12..0e1ff34 100644
 --- a/runtime/app/game_files.cpp
 +++ b/runtime/app/game_files.cpp
 @@ -1,5 +1,6 @@
@@ -448,7 +448,7 @@ index 07f2e12..64eef9b 100644
 -            if (ext == L".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
 +            std::string ext = e.path().extension().string();
 +            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
-+            if (ext == ".iso" && e.is_regular_file(ec)) isos.push_back(e.path());
++            if ((ext == ".iso" || ext == ".xiso") && e.is_regular_file(ec)) isos.push_back(e.path());
          }
      std::sort(isos.begin(), isos.end());
  
@@ -459,7 +459,7 @@ index 07f2e12..64eef9b 100644
 +#ifdef _WIN32
          MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);
 +#else
-+        std::fprintf(stderr, "Missing game files in assets/ (place %s or .iso there)\n", IMAGE_XBE);
++        std::fprintf(stderr, "Missing game files in assets/ (place %s or .iso/.xiso there)\n", IMAGE_XBE);
 +#endif
          return false;
      }
