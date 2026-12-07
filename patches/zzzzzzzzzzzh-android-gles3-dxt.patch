@@ -1,0 +1,629 @@
+diff --git a/runtime/gpu/dxt_decode.h b/runtime/gpu/dxt_decode.h
+new file mode 100644
+index 0000000..7e819d2
+--- /dev/null
++++ b/runtime/gpu/dxt_decode.h
+@@ -0,0 +1,153 @@
++// CPU decode of the console's DXT levels to tightly packed RGBA8.
++//
++// The Xbox DXT formats arrive as ordinary BC1/BC2/BC3 blocks: 4x4 texels per
++// block, blocks in row-major order, and the color block always last. That is
++// exactly what D3D11 accepts (DXGI_FORMAT_BC*), but GLES has no S3TC on mobile
++// GPUs, so the GLES backend has to expand the blocks itself before uploading.
++//
++//   BC1 (DXT1), 8 bytes:  RGB565 c0, RGB565 c1, 2 bits per texel.
++//   BC2 (DXT3), 16 bytes: 4-bit explicit alpha per texel, then a BC1 color block.
++//   BC3 (DXT5), 16 bytes: BC4 alpha (a0, a1, 3 bits per texel), then a BC1 color
++//                         block.
++//
++// BC1 picks its palette from the endpoint order (c0 > c1 gives four opaque
++// colors, otherwise three colors plus transparent black, the 1-bit alpha the
++// title uses for foliage and decals). BC2 and BC3 always use the four color
++// palette and take alpha from their own block.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++
++namespace gpu {
++
++enum class BcFormat { BC1, BC2, BC3 };
++
++namespace bc {
++
++// 5/6 bit channels to 8, replicating the high bits the same way texture.cpp does
++inline uint8_t Expand5(uint32_t v) { return uint8_t((v << 3) | (v >> 2)); }
++inline uint8_t Expand6(uint32_t v) { return uint8_t((v << 2) | (v >> 4)); }
++
++struct Color {
++    uint8_t r, g, b, a;
++};
++
++inline uint16_t Read16(const uint8_t* p) { return uint16_t(p[0] | (p[1] << 8)); }
++inline uint32_t Read32(const uint8_t* p) {
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
++}
++
++inline Color From565(uint16_t c) {
++    Color o;
++    o.r = Expand5((c >> 11) & 0x1F);
++    o.g = Expand6((c >> 5) & 0x3F);
++    o.b = Expand5(c & 0x1F);
++    o.a = 255;
++    return o;
++}
++
++// (wa * a + wb * b) / den on every channel but alpha
++inline Color Mix(const Color& a, const Color& b, int wa, int wb, int den) {
++    Color o;
++    o.r = uint8_t((wa * a.r + wb * b.r) / den);
++    o.g = uint8_t((wa * a.g + wb * b.g) / den);
++    o.b = uint8_t((wa * a.b + wb * b.b) / den);
++    o.a = 255;
++    return o;
++}
++
++// The four color palette entries of one BC color block. four_color is false only
++// for BC1 with c0 <= c1, where entry 3 is transparent black and entry 2 is the
++// halfway color.
++inline void ColorPalette(uint16_t c0, uint16_t c1, bool four_color, Color out[4]) {
++    const Color e0 = From565(c0);
++    const Color e1 = From565(c1);
++    out[0] = e0;
++    out[1] = e1;
++    if (four_color) {
++        out[2] = Mix(e0, e1, 2, 1, 3);
++        out[3] = Mix(e0, e1, 1, 2, 3);
++    } else {
++        out[2] = Mix(e0, e1, 1, 1, 2);
++        out[3] = Color{0, 0, 0, 0};
++    }
++}
++
++// BC3's BC4 alpha block: 8 levels from two endpoints, or 6 interpolated levels
++// plus the two extremes 0 and 255.
++inline void AlphaPalette(uint8_t a0, uint8_t a1, uint8_t out[8]) {
++    out[0] = a0;
++    out[1] = a1;
++    if (a0 > a1) {
++        for (int i = 1; i < 7; ++i) out[i + 1] = uint8_t(((7 - i) * a0 + i * a1) / 7);
++    } else {
++        for (int i = 1; i < 5; ++i) out[i + 1] = uint8_t(((5 - i) * a0 + i * a1) / 5);
++        out[6] = 0;
++        out[7] = 255;
++    }
++}
++
++inline void Store(uint8_t* out, uint32_t w, uint32_t x, uint32_t y, Color c) {
++    uint8_t* p = out + (size_t(y) * w + x) * 4;
++    p[0] = c.r;
++    p[1] = c.g;
++    p[2] = c.b;
++    p[3] = c.a;
++}
++
++}  // namespace bc
++
++inline uint32_t BcBlockBytes(BcFormat fmt) { return fmt == BcFormat::BC1 ? 8u : 16u; }
++
++// Size of one level's block data as DecodeLevel produces it.
++inline size_t BcLevelBytes(BcFormat fmt, uint32_t w, uint32_t h) {
++    return size_t((w + 3) / 4) * size_t((h + 3) / 4) * BcBlockBytes(fmt);
++}
++
++// blocks: row-major 4x4 blocks, 8 bytes each for BC1 and 16 for BC2/BC3.
++// out: w * h * 4 bytes, R, G, B, A per texel, no padding between rows.
++inline void DecodeBcToRgba8(BcFormat fmt, const uint8_t* blocks, uint32_t w, uint32_t h, uint8_t* out) {
++    if (!blocks || !out || !w || !h) return;
++    const uint32_t blocks_x = (w + 3) / 4;
++    const uint32_t blocks_y = (h + 3) / 4;
++    const uint32_t block_bytes = BcBlockBytes(fmt);
++
++    for (uint32_t by = 0; by < blocks_y; ++by) {
++        for (uint32_t bx = 0; bx < blocks_x; ++bx) {
++            const uint8_t* block = blocks + (size_t(by) * blocks_x + bx) * block_bytes;
++            const uint8_t* color_block = fmt == BcFormat::BC1 ? block : block + 8;
++            const uint32_t c0 = bc::Read16(color_block);
++            const uint32_t c1 = bc::Read16(color_block + 2);
++            const bool four_color = fmt != BcFormat::BC1 || c0 > c1;
++
++            bc::Color palette[4];
++            bc::ColorPalette(uint16_t(c0), uint16_t(c1), four_color, palette);
++
++            uint8_t alpha_palette[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++            if (fmt == BcFormat::BC3) bc::AlphaPalette(block[0], block[1], alpha_palette);
++            const uint64_t alpha_bits = fmt == BcFormat::BC3
++                                            ? uint64_t(bc::Read32(block + 2)) | (uint64_t(bc::Read16(block + 6)) << 32)
++                                            : 0;
++
++            const uint32_t index_bits = bc::Read32(color_block + 4);
++            for (uint32_t ty = 0; ty < 4; ++ty) {
++                for (uint32_t tx = 0; tx < 4; ++tx) {
++                    const uint32_t x = bx * 4 + tx, y = by * 4 + ty;
++                    if (x >= w || y >= h) continue;
++
++                    const uint32_t texel = ty * 4 + tx;
++                    bc::Color c = palette[(index_bits >> (2 * texel)) & 3u];
++                    if (fmt == BcFormat::BC2) {
++                        const uint8_t nibble = uint8_t((block[texel / 2] >> ((texel & 1) * 4)) & 0x0F);
++                        c.a = uint8_t(nibble * 17);
++                    } else if (fmt == BcFormat::BC3) {
++                        c.a = alpha_palette[(alpha_bits >> (3 * texel)) & 7u];
++                    }
++                    bc::Store(out, w, x, y, c);
++                }
++            }
++        }
++    }
++}
++
++}  // namespace gpu
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index f963bca..81dfddb 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -1,8 +1,19 @@
+-// OpenGL 3.3 Core renderer for non-Windows hosts (Linux / SDL3).
++// OpenGL 3.3 Core renderer for non-Windows hosts (Linux / SDL3), OpenGL ES 3.2 on Android.
+ #ifndef _WIN32
+ 
++// Android has no desktop GL: the NDK's GLES3 headers declare the entry points
++// directly and libGLESv3.so exports them, so there is nothing for SDL_GL_GetProcAddress
++// to resolve and no S3TC to upload DXT as compressed textures.
++#if defined(__ANDROID__) && !defined(XBE_GLES)
++#define XBE_GLES 1
++#endif
++
+ #include <SDL3/SDL.h>
++#if defined(XBE_GLES)
++#include <GLES3/gl32.h>
++#else
+ #include <SDL3/SDL_opengl.h>
++#endif
+ #include <backends/imgui_impl_opengl3.h>
+ #include <backends/imgui_impl_sdl3.h>
+ #include <imgui.h>
+@@ -20,6 +31,7 @@
+ #include "app/app.h"
+ #include "core/log.h"
+ #include "gpu/backend.h"
++#include "gpu/dxt_decode.h"
+ #include "gpu/dxgi_compat.h"
+ #include "gpu/state.h"
+ #include "gpu/texture.h"
+@@ -30,6 +42,14 @@ namespace gpu {
+ 
+ namespace {
+ 
++// One call site per GL function either way: the loaded pointer on desktop, the
++// exported symbol on GLES.
++#if defined(XBE_GLES)
++#define GLFN(name) gl##name
++#else
++#define GLFN(name) gl_.name
++#endif
++
+ #ifndef GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+ #define GL_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
+ #define GL_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
+@@ -45,6 +65,7 @@ namespace {
+ #define GL_MIRRORED_REPEAT 0x8370
+ #endif
+ 
++#if !defined(XBE_GLES)
+ // GL 3.3 Core entry points loaded via SDL_GL_GetProcAddress
+ struct GlProcs {
+     PFNGLGENBUFFERSPROC GenBuffers = nullptr;
+@@ -138,9 +159,16 @@ struct GlProcs {
+         return true;
+     }
+ };
++#endif  // !XBE_GLES
++
++// GLSL prologue: ES 3.00 has no default float precision in the fragment stage
++#if defined(XBE_GLES)
++constexpr const char* kGlslHead = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
++#else
++constexpr const char* kGlslHead = "#version 330 core\n";
++#endif
+ 
+ constexpr const char* kVertSrc = R"GLSL(
+-#version 330 core
+ layout(location = 0) in vec4 aPos;
+ layout(location = 1) in vec4 aColor;
+ layout(location = 2) in vec4 aTex0;
+@@ -166,7 +194,6 @@ void main() {
+ )GLSL";
+ 
+ constexpr const char* kFragSrc = R"GLSL(
+-#version 330 core
+ in vec4 vColor;
+ in vec2 vTex0;
+ 
+@@ -268,17 +295,17 @@ class GlBackend final : public Backend {
+ public:
+     ~GlBackend() override {
+         for (auto& [k, rt] : targets_) {
+-            if (rt.fbo) gl_.DeleteFramebuffers(1, &rt.fbo);
++            if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             if (rt.color) glDeleteTextures(1, &rt.color);
+-            if (rt.depth) gl_.DeleteRenderbuffers(1, &rt.depth);
++            if (rt.depth) GLFN(DeleteRenderbuffers)(1, &rt.depth);
+         }
+         for (auto& [k, tex] : textures_) {
+             if (tex.id) glDeleteTextures(1, &tex.id);
+         }
+-        if (prog_) gl_.DeleteProgram(prog_);
+-        if (vao_) gl_.DeleteVertexArrays(1, &vao_);
+-        if (vbo_) gl_.DeleteBuffers(1, &vbo_);
+-        if (ibo_) gl_.DeleteBuffers(1, &ibo_);
++        if (prog_) GLFN(DeleteProgram)(prog_);
++        if (vao_) GLFN(DeleteVertexArrays)(1, &vao_);
++        if (vbo_) GLFN(DeleteBuffers)(1, &vbo_);
++        if (ibo_) GLFN(DeleteBuffers)(1, &ibo_);
+     }
+ 
+     bool Init(uint32_t w, uint32_t h) override {
+@@ -288,43 +315,56 @@ public:
+         if (!win) return false;
+         SDL_GLContext ctx = SDL_GL_GetCurrentContext();
+         if (!ctx) {
++#if defined(XBE_GLES)
++            // Nothing current yet: ask for the ES 3.2 profile instead of a desktop one
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 2);
++#endif
+             ctx = SDL_GL_CreateContext(win);
+         }
+         if (!ctx || !SDL_GL_MakeCurrent(win, ctx)) {
+             LOGE("gl: SDL_GL_MakeCurrent failed: %s", SDL_GetError());
+             return false;
+         }
+-        if (!gl_.Load()) return false;
++#if defined(XBE_GLES)
++        // libGLESv3 exports every entry point used below, so nothing to load
++        const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++        LOGR("gl: ES context: %s", version ? version : "unknown");
++#else
++        if (!GLFN(Load)()) return false;
++#endif
++        s3tc_ = ProbeS3tc();
+ 
+         GLuint vs = Compile(GL_VERTEX_SHADER, kVertSrc);
+         GLuint fs = Compile(GL_FRAGMENT_SHADER, kFragSrc);
+         if (!vs || !fs) return false;
+-        prog_ = gl_.CreateProgram();
+-        gl_.AttachShader(prog_, vs);
+-        gl_.AttachShader(prog_, fs);
+-        gl_.LinkProgram(prog_);
+-        gl_.DeleteShader(vs);
+-        gl_.DeleteShader(fs);
++        prog_ = GLFN(CreateProgram)();
++        GLFN(AttachShader)(prog_, vs);
++        GLFN(AttachShader)(prog_, fs);
++        GLFN(LinkProgram)(prog_);
++        GLFN(DeleteShader)(vs);
++        GLFN(DeleteShader)(fs);
+         GLint linked = 0;
+-        gl_.GetProgramiv(prog_, GL_LINK_STATUS, &linked);
++        GLFN(GetProgramiv)(prog_, GL_LINK_STATUS, &linked);
+         if (!linked) {
+             char log[512];
+-            gl_.GetProgramInfoLog(prog_, sizeof(log), nullptr, log);
++            GLFN(GetProgramInfoLog)(prog_, sizeof(log), nullptr, log);
+             LOGE("gl: link failed: %s", log);
+             return false;
+         }
+ 
+-        u_mvp_ = gl_.GetUniformLocation(prog_, "uMvp");
+-        u_viewport_ = gl_.GetUniformLocation(prog_, "uViewport");
+-        u_pretrans_ = gl_.GetUniformLocation(prog_, "uPretransformed");
+-        u_tex0_ = gl_.GetUniformLocation(prog_, "uTex0");
+-        u_has_tex0_ = gl_.GetUniformLocation(prog_, "uHasTex0");
+-        u_alpha_test_ = gl_.GetUniformLocation(prog_, "uAlphaTest");
+-        u_alpha_ref_ = gl_.GetUniformLocation(prog_, "uAlphaRef");
+-
+-        gl_.GenVertexArrays(1, &vao_);
+-        gl_.GenBuffers(1, &vbo_);
+-        gl_.GenBuffers(1, &ibo_);
++        u_mvp_ = GLFN(GetUniformLocation)(prog_, "uMvp");
++        u_viewport_ = GLFN(GetUniformLocation)(prog_, "uViewport");
++        u_pretrans_ = GLFN(GetUniformLocation)(prog_, "uPretransformed");
++        u_tex0_ = GLFN(GetUniformLocation)(prog_, "uTex0");
++        u_has_tex0_ = GLFN(GetUniformLocation)(prog_, "uHasTex0");
++        u_alpha_test_ = GLFN(GetUniformLocation)(prog_, "uAlphaTest");
++        u_alpha_ref_ = GLFN(GetUniformLocation)(prog_, "uAlphaRef");
++
++        GLFN(GenVertexArrays)(1, &vao_);
++        GLFN(GenBuffers)(1, &vbo_);
++        GLFN(GenBuffers)(1, &ibo_);
+         return true;
+     }
+ 
+@@ -332,7 +372,7 @@ public:
+                uint32_t stencil) override {
+         RenderTarget* rt = EnsureTarget(s.rt);
+         if (!rt) return;
+-        gl_.BindFramebuffer(GL_FRAMEBUFFER, rt->fbo);
++        GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+         glDisable(GL_SCISSOR_TEST);
+ 
+         GLbitfield mask = 0;
+@@ -347,7 +387,11 @@ public:
+         }
+         if (flags & 2) {  // D3DCLEAR_ZBUFFER
+             glDepthMask(GL_TRUE);
++#if defined(XBE_GLES)
++            glClearDepthf(z);  // ES only has the float form
++#else
+             glClearDepth(double(z));
++#endif
+             mask |= GL_DEPTH_BUFFER_BIT;
+         }
+         if (flags & 4) {  // D3DCLEAR_STENCIL
+@@ -442,7 +486,7 @@ public:
+             }
+         }
+ 
+-        gl_.BindFramebuffer(GL_FRAMEBUFFER, rt->fbo);
++        GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+         glViewport(GLint(s.viewport.x), GLint(rt->h) - GLint(s.viewport.y + s.viewport.h),
+                    GLsizei(s.viewport.w), GLsizei(s.viewport.h));
+ 
+@@ -481,34 +525,34 @@ public:
+             glCullFace(cull == 2 ? GL_FRONT : GL_BACK);
+         }
+ 
+-        gl_.UseProgram(prog_);
++        GLFN(UseProgram)(prog_);
+         // Fixed-function World * View * Projection (transforms[256] = World0, [2] = View, [3] = Projection)
+         float wv[16], mvp[16];
+         MatMul4(s.transforms[256].data(), s.transforms[2].data(), wv);
+         MatMul4(wv, s.transforms[3].data(), mvp);
+         // Flip Y for FBO vs screen coords
+-        gl_.UniformMatrix4fv(u_mvp_, 1, GL_FALSE, mvp);
++        GLFN(UniformMatrix4fv)(u_mvp_, 1, GL_FALSE, mvp);
+         float vp[4] = {float(s.viewport.x), float(s.viewport.y), float(s.viewport.w), float(s.viewport.h)};
+-        gl_.Uniform4fv(u_viewport_, 1, vp);
+-        gl_.Uniform1i(u_pretrans_, as.pretransformed ? 1 : 0);
+-        gl_.Uniform1i(u_alpha_test_, s.simple[kMAlphaTestEnable / 4] ? 1 : 0);
+-        gl_.Uniform1f(u_alpha_ref_, (s.simple[kMAlphaRef / 4] & 0xFF) / 255.0f);
++        GLFN(Uniform4fv)(u_viewport_, 1, vp);
++        GLFN(Uniform1i)(u_pretrans_, as.pretransformed ? 1 : 0);
++        GLFN(Uniform1i)(u_alpha_test_, s.simple[kMAlphaTestEnable / 4] ? 1 : 0);
++        GLFN(Uniform1f)(u_alpha_ref_, (s.simple[kMAlphaRef / 4] & 0xFF) / 255.0f);
+ 
+         GLuint tex0 = s.textures[0] ? EnsureTexture(s.textures[0], s.palettes[0], s.tss[0]) : 0;
+-        gl_.ActiveTexture(GL_TEXTURE0);
++        GLFN(ActiveTexture)(GL_TEXTURE0);
+         glBindTexture(GL_TEXTURE_2D, tex0);
+-        gl_.Uniform1i(u_tex0_, 0);
+-        gl_.Uniform1i(u_has_tex0_, tex0 ? 1 : 0);
+-
+-        gl_.BindVertexArray(vao_);
+-        gl_.BindBuffer(GL_ARRAY_BUFFER, vbo_);
+-        gl_.BufferData(GL_ARRAY_BUFFER, GLsizeiptr(packed.size() * sizeof(float)), packed.data(), GL_STREAM_DRAW);
+-        gl_.EnableVertexAttribArray(0);
+-        gl_.VertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(0));
+-        gl_.EnableVertexAttribArray(1);
+-        gl_.VertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(16));
+-        gl_.EnableVertexAttribArray(2);
+-        gl_.VertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(32));
++        GLFN(Uniform1i)(u_tex0_, 0);
++        GLFN(Uniform1i)(u_has_tex0_, tex0 ? 1 : 0);
++
++        GLFN(BindVertexArray)(vao_);
++        GLFN(BindBuffer)(GL_ARRAY_BUFFER, vbo_);
++        GLFN(BufferData)(GL_ARRAY_BUFFER, GLsizeiptr(packed.size() * sizeof(float)), packed.data(), GL_STREAM_DRAW);
++        GLFN(EnableVertexAttribArray)(0);
++        GLFN(VertexAttribPointer)(0, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(0));
++        GLFN(EnableVertexAttribArray)(1);
++        GLFN(VertexAttribPointer)(1, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(16));
++        GLFN(EnableVertexAttribArray)(2);
++        GLFN(VertexAttribPointer)(2, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(32));
+ 
+         GLenum mode = GL_TRIANGLES;
+         if (as.topology == Topology::Points) mode = GL_POINTS;
+@@ -516,9 +560,9 @@ public:
+         else if (as.strip) mode = GL_TRIANGLE_STRIP;
+ 
+         if (as.index_count > 0 && as.index_src) {
+-            gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo_);
++            GLFN(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+             GLsizeiptr bytes = GLsizeiptr(as.index_count) * (as.index16 ? 2 : 4);
+-            gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER, bytes, as.index_src, GL_STREAM_DRAW);
++            GLFN(BufferData)(GL_ELEMENT_ARRAY_BUFFER, bytes, as.index_src, GL_STREAM_DRAW);
+             glDrawElements(mode, GLsizei(as.index_count), as.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, nullptr);
+         } else {
+             glDrawArrays(mode, 0, GLsizei(as.draw_count));
+@@ -536,7 +580,7 @@ public:
+         int win_w = int(width_), win_h = int(height_);
+         SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
+ 
+-        gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
++        GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+         glDisable(GL_SCISSOR_TEST);
+         glDisable(GL_DEPTH_TEST);
+         glDisable(GL_BLEND);
+@@ -546,11 +590,18 @@ public:
+ 
+         if (auto it = targets_.find(front.data); it != targets_.end() && it->second.fbo) {
+             const RenderTarget& rt = it->second;
+-            gl_.BindFramebuffer(GL_READ_FRAMEBUFFER, rt.fbo);
+-            gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+-            gl_.BlitFramebuffer(0, 0, GLint(rt.w), GLint(rt.h), 0, win_h, win_w, 0,
+-                                GL_COLOR_BUFFER_BIT, GL_LINEAR);
+-            gl_.BindFramebuffer(GL_FRAMEBUFFER, 0);
++            GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, rt.fbo);
++            GLFN(BindFramebuffer)(GL_DRAW_FRAMEBUFFER, 0);
++#if defined(XBE_GLES)
++            // ES 3.0 only allows GL_LINEAR when the two formats are in the same class,
++            // and the RGBA8 target is blitted into the RGB8 default framebuffer
++            const GLenum filter = GL_NEAREST;
++#else
++            const GLenum filter = GL_LINEAR;
++#endif
++            GLFN(BlitFramebuffer)(0, 0, GLint(rt.w), GLint(rt.h), 0, win_h, win_w, 0, GL_COLOR_BUFFER_BIT,
++                                  filter);
++            GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+         }
+ 
+         if (app::kGame.ui) {
+@@ -573,17 +624,50 @@ public:
+     void SetGamma(const uint8_t*) override {}
+ 
+ private:
+-    GLuint Compile(GLenum type, const char* src) {
+-        GLuint s = gl_.CreateShader(type);
+-        gl_.ShaderSource(s, 1, &src, nullptr);
+-        gl_.CompileShader(s);
++    // GL_EXT_texture_compression_s3tc decides whether DXT levels can be uploaded as
++    // compressed textures or have to be decoded to RGBA8 first. ES 3.0 dropped the
++    // GL_EXTENSIONS string, so the list comes from glGetStringi.
++    static bool ProbeS3tc() {
++        static constexpr const char* kS3tc = "GL_EXT_texture_compression_s3tc";
++#if defined(XBE_GLES)
++        GLint count = 0;
++        glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++        for (GLint i = 0; i < count; ++i) {
++            const auto* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, GLuint(i)));
++            if (ext && std::strcmp(ext, kS3tc) == 0) return true;
++        }
++        const auto* all = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
++        return all && std::strstr(all, kS3tc) != nullptr;
++#else
++        auto get_string_i = reinterpret_cast<PFNGLGETSTRINGIPROC>(SDL_GL_GetProcAddress("glGetStringi"));
++        if (get_string_i) {
++            GLint count = 0;
++            glGetIntegerv(GL_NUM_EXTENSIONS, &count);
++            for (GLint i = 0; i < count; ++i) {
++                const auto* ext = reinterpret_cast<const char*>(get_string_i(GL_EXTENSIONS, GLuint(i)));
++                if (ext && std::strcmp(ext, kS3tc) == 0) return true;
++            }
++            return false;
++        }
++        // GL 3.2+ always has glGetStringi; without it the list is unavailable here
++        const auto* all = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
++        return !all || std::strstr(all, kS3tc) != nullptr;
++#endif
++    }
++
++    GLuint Compile(GLenum type, const char* body) {
++        // The prologue carries the #version line, which must come first in the shader
++        const char* srcs[2] = {kGlslHead, body};
++        GLuint s = GLFN(CreateShader)(type);
++        GLFN(ShaderSource)(s, 2, srcs, nullptr);
++        GLFN(CompileShader)(s);
+         GLint ok = 0;
+-        gl_.GetShaderiv(s, GL_COMPILE_STATUS, &ok);
++        GLFN(GetShaderiv)(s, GL_COMPILE_STATUS, &ok);
+         if (!ok) {
+             char log[512];
+-            gl_.GetShaderInfoLog(s, sizeof(log), nullptr, log);
++            GLFN(GetShaderInfoLog)(s, sizeof(log), nullptr, log);
+             LOGE("gl: shader compile failed: %s", log);
+-            gl_.DeleteShader(s);
++            GLFN(DeleteShader)(s);
+             return 0;
+         }
+         return s;
+@@ -599,9 +683,9 @@ private:
+         auto& rt = targets_[s.data];
+         if (rt.fbo && rt.w == w && rt.h == h) return &rt;
+         if (rt.fbo) {
+-            gl_.DeleteFramebuffers(1, &rt.fbo);
++            GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             glDeleteTextures(1, &rt.color);
+-            gl_.DeleteRenderbuffers(1, &rt.depth);
++            GLFN(DeleteRenderbuffers)(1, &rt.depth);
+         }
+         rt.w = w;
+         rt.h = h;
+@@ -611,14 +695,14 @@ private:
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+ 
+-        gl_.GenRenderbuffers(1, &rt.depth);
+-        gl_.BindRenderbuffer(GL_RENDERBUFFER, rt.depth);
+-        gl_.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, GLsizei(w), GLsizei(h));
++        GLFN(GenRenderbuffers)(1, &rt.depth);
++        GLFN(BindRenderbuffer)(GL_RENDERBUFFER, rt.depth);
++        GLFN(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, GLsizei(w), GLsizei(h));
+ 
+-        gl_.GenFramebuffers(1, &rt.fbo);
+-        gl_.BindFramebuffer(GL_FRAMEBUFFER, rt.fbo);
+-        gl_.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
+-        gl_.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth);
++        GLFN(GenFramebuffers)(1, &rt.fbo);
++        GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt.fbo);
++        GLFN(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
++        GLFN(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth);
+         return &rt;
+     }
+ 
+@@ -652,14 +736,32 @@ private:
+             glBindTexture(GL_TEXTURE_2D, entry.id);
+             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+             if (fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3) {
+-                GLenum fmt = fi.host == Host::BC1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+-                             : fi.host == Host::BC2 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+-                                                    : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+-                gl_.CompressedTexImage2D(GL_TEXTURE_2D, 0, fmt, GLsizei(d.width), GLsizei(d.height), 0,
+-                                         GLsizei(px.size()), px.data());
++                const BcFormat bc = fi.host == Host::BC1 ? BcFormat::BC1
++                                    : fi.host == Host::BC2 ? BcFormat::BC2
++                                                           : BcFormat::BC3;
++                if (s3tc_ && px.size() >= BcLevelBytes(bc, d.width, d.height)) {
++                    GLenum fmt = bc == BcFormat::BC1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
++                                 : bc == BcFormat::BC2 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
++                                                       : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
++                    GLFN(CompressedTexImage2D)(GL_TEXTURE_2D, 0, fmt, GLsizei(d.width), GLsizei(d.height), 0,
++                                               GLsizei(px.size()), px.data());
++                } else if (px.size() >= BcLevelBytes(bc, d.width, d.height)) {
++                    // No S3TC on this driver (mobile GLES): expand the blocks on the CPU
++                    std::vector<uint8_t> rgba(size_t(d.width) * d.height * 4);
++                    DecodeBcToRgba8(bc, px.data(), d.width, d.height, rgba.data());
++                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_RGBA,
++                                 GL_UNSIGNED_BYTE, rgba.data());
++                }
+             } else if (fi.host == Host::BGRA8 && !px.empty()) {
++#if defined(XBE_GLES)
++                // ES 3.x takes no GL_BGRA upload format, so hand the driver RGBA
++                for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
++                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_RGBA,
++                             GL_UNSIGNED_BYTE, px.data());
++#else
+                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_BGRA,
+                              GL_UNSIGNED_BYTE, px.data());
++#endif
+             }
+         } else {
+             glBindTexture(GL_TEXTURE_2D, entry.id);
+@@ -671,7 +773,10 @@ private:
+         return entry.id;
+     }
+ 
++#if !defined(XBE_GLES)
+     GlProcs gl_;
++#endif
++    bool s3tc_ = false;
+     uint32_t width_ = 640, height_ = 480;
+     GLuint prog_ = 0, vao_ = 0, vbo_ = 0, ibo_ = 0;
+     GLint u_mvp_ = -1, u_viewport_ = -1, u_pretrans_ = -1;
+diff --git a/runtime/xdk/d3d8.cpp b/runtime/xdk/d3d8.cpp
+index 098cea6..bdb7a64 100644
+--- a/runtime/xdk/d3d8.cpp
++++ b/runtime/xdk/d3d8.cpp
+@@ -92,6 +92,12 @@ namespace {
+ #ifndef XBE_RENDER_THREAD
+ #define XBE_RENDER_THREAD 1
+ #endif
++// Android: an EGL context is current on exactly one thread and the render worker in
++// render_thread.cpp never calls SDL_GL_MakeCurrent, so draws stay on the title's thread.
++#if defined(__ANDROID__)
++#undef XBE_RENDER_THREAD
++#define XBE_RENDER_THREAD 0
++#endif
+ constexpr bool kRenderThread = XBE_RENDER_THREAD;
+ 
+ // D3D globals of this build
