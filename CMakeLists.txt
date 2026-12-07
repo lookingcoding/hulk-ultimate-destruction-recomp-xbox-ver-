@@ -1,7 +1,39 @@
 # The Incredible Hulk: Ultimate Destruction (original Xbox), statically recompiled
 
 cmake_minimum_required(VERSION 3.25)
+
+# -march=x86-64-v2 is an x86-64 ISA level and the presets pass it in the cache variables, so it has to leave the
+# flags before project() runs its compiler check: otherwise a cross build for another architecture stops there with
+# "unsupported argument 'x86-64-v2'". On x86-64 the level goes back into the cache afterwards, and elsewhere the char
+# signedness it stands for is restored instead: ARM defaults to unsigned char, while the recompiled guest code and the
+# host code written for it assume the x86 signed one.
+set(HULK_X86_ISA)
+foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+    string(REGEX MATCH "-march=[^ ]*x86-64[^ ]*" isa "${${flags}}")
+    if(isa)
+        if(NOT HULK_X86_ISA)
+            set(HULK_X86_ISA "${isa}")
+        endif()
+        string(REGEX REPLACE " ?-march=[^ ]*x86-64[^ ]*" "" cleaned "${${flags}}")
+        string(STRIP "${cleaned}" cleaned)
+        set(${flags} "${cleaned}" CACHE STRING "" FORCE)
+    endif()
+endforeach()
+
 project(HulkRecompiled LANGUAGES C CXX)
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(HULK_X86_ISA)
+        foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+            if(NOT "${${flags}}" MATCHES "-march=[^ ]*x86-64[^ ]*")
+                string(STRIP "${${flags}} ${HULK_X86_ISA}" restored)
+                set(${flags} "${restored}" CACHE STRING "" FORCE)
+            endif()
+        endforeach()
+    endif()
+else()
+    add_compile_options(-fsigned-char)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

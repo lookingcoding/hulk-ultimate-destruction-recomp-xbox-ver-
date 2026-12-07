@@ -1,0 +1,177 @@
+diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
+index 5117089..d61d6f0 100644
+--- a/cmake/XbeRecomp.cmake
++++ b/cmake/XbeRecomp.cmake
+@@ -1,6 +1,19 @@
+ # Original Xbox static recompilation: xbe_recomp, the host runtime and add_xbe_image()
+ include_guard(GLOBAL)
+ 
++# -march=x86-64-v2 comes from the desktop presets and is an x86-64 ISA level, which clang rejects as an unknown CPU
++# for any other architecture. The top-level project strips it the same way; a project that includes this file alone
++# (the Android port) gets the same treatment here, plus the x86 char signedness the guest code assumes (ARM defaults
++# to unsigned char).
++if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
++    foreach(flags CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
++        string(REGEX REPLACE " ?-march=[^ ]*x86-64[^ ]*" "" cleaned "${${flags}}")
++        string(STRIP "${cleaned}" cleaned)
++        set(${flags} "${cleaned}")
++    endforeach()
++    add_compile_options(-fsigned-char)
++endif()
++
+ get_filename_component(XBE_SDK_DIR ${CMAKE_CURRENT_LIST_DIR}/.. ABSOLUTE)
+ # build scripts find the SDK's xdk folder and THIRD_PARTY.txt through this
+ file(TO_NATIVE_PATH "${XBE_SDK_DIR}" XBE_SDK_DIR_NATIVE)
+diff --git a/runtime/cpu/dispatch.cpp b/runtime/cpu/dispatch.cpp
+index 0d81740..2aa2ca5 100644
+--- a/runtime/cpu/dispatch.cpp
++++ b/runtime/cpu/dispatch.cpp
+@@ -25,8 +25,10 @@
+ #include <intrin.h>
+ #else
+ #include <dlfcn.h>
++#if defined(__x86_64__) || defined(_M_X64)
+ #include <x86intrin.h>
+ #endif
++#endif
+ 
+ #ifdef _WIN32
+ // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
+@@ -281,6 +283,9 @@ void x86_trap(X86Context& ctx, uint32_t va, const char* what) {
+     logx::Flush();
+ #ifdef _WIN32
+     __debugbreak();
++#elif defined(__aarch64__)
++    // a trap is the portable stand-in for a debugger breakpoint on arm64
++    __builtin_trap();
+ #endif
+     std::abort();
+ }
+diff --git a/runtime/gpu/render_thread.cpp b/runtime/gpu/render_thread.cpp
+index f0e4e0a..fcc1218 100644
+--- a/runtime/gpu/render_thread.cpp
++++ b/runtime/gpu/render_thread.cpp
+@@ -11,7 +11,9 @@
+ #endif
+ #include <windows.h>
+ #endif
++#if defined(__x86_64__) || defined(_M_X64)
+ #include <smmintrin.h>
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -82,6 +84,7 @@ std::vector<Range> StateRanges() {
+     };
+ }
+ 
++#if defined(__x86_64__) || defined(_M_X64)
+ // equal bytes, 16 at a time: most of the state is compared on every draw
+ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+     size_t i = 0;
+@@ -92,6 +95,10 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
+     if (!_mm_testz_si128(diff, diff)) return false;
+     return i == n || !std::memcmp(a + i, b + i, n - i);
+ }
++#else
++// the same test without SSE4.1: the library's memcmp is vectorised to NEON on arm64
++bool Same(const uint8_t* a, const uint8_t* b, size_t n) { return !n || !std::memcmp(a, b, n); }
++#endif
+ 
+ using Clock = std::chrono::steady_clock;
+ uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
+diff --git a/runtime/kernel/memory.cpp b/runtime/kernel/memory.cpp
+index be024fa..1333929 100644
+--- a/runtime/kernel/memory.cpp
++++ b/runtime/kernel/memory.cpp
+@@ -13,6 +13,8 @@
+ #include <windows.h>
+ #else
+ #include <sys/mman.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ #endif
+ 
+ namespace mem {
+@@ -22,6 +24,44 @@ static std::recursive_mutex g_lock;
+ 
+ uint8_t* Base() { return g_base; }
+ 
++#ifndef _WIN32
++// The guest's page stays 4 KB, but the host may use larger ones: a 16 KB-page kernel (Android 15 and later) fails
++// mprotect/madvise on a range that is not a whole multiple of its own page with EINVAL. Mapping calls are rounded to
++// host pages, while the commit bookkeeping below stays at guest granularity.
++static size_t HostPage() {
++    static const size_t page = [] {
++        const long size = sysconf(_SC_PAGESIZE);
++        return size > 0 ? size_t(size) : size_t(kPage);
++    }();
++    return page;
++}
++
++// the guest range [va, va + size) widened to every host page it touches: a commit may reach a little further
++static void HostOuterRange(uint32_t va, uint32_t size, uint32_t& first, uint64_t& end) {
++    const uint64_t page = HostPage();
++    first = uint32_t(uint64_t(va) & ~(page - 1));
++    end = (uint64_t(va) + size + page - 1) & ~(page - 1);
++}
++
++// the host pages the guest range [va, va + size) covers completely: a decommit never takes an edge host page that
++// still holds a committed guest neighbour
++static void HostInnerRange(uint32_t va, uint32_t size, uint32_t& first, uint64_t& end) {
++    const uint64_t page = HostPage();
++    first = uint32_t((uint64_t(va) + page - 1) & ~(page - 1));
++    end = (uint64_t(va) + size) & ~(page - 1);
++}
++
++// the raw file behind the two views of physical memory. <sys/mman.h> only declares memfd_create from API 30 on, while
++// the kernel behind minSdk 29 has had the call all along.
++static int CreateMemoryFile(const char* name) {
++#if defined(__ANDROID__) && __ANDROID_API__ < 30
++    return int(syscall(__NR_memfd_create, name, 0u));
++#else
++    return memfd_create(name, 0);
++#endif
++}
++#endif
++
+ // physical memory shows at 0x80000000 and again at 0xF0000000 (write combined view)
+ static bool InPhysical(uint32_t va) {
+     return (va >= kContiguousBase && va < kContiguousBase + kPhysicalSize) ||
+@@ -57,7 +97,7 @@ bool Init() {
+ #else
+     void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+     g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+-    int fd = g_base ? memfd_create("ram", 0) : -1;
++    int fd = g_base ? CreateMemoryFile("ram") : -1;
+     if (fd < 0 || ftruncate(fd, kPhysicalSize) ||
+         mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+         mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+@@ -85,7 +125,10 @@ bool Commit(uint32_t va, uint32_t size) {
+         return false;
+     }
+ #else
+-    if (mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE)) {
++    uint32_t host_first;
++    uint64_t host_end;
++    HostOuterRange(first, uint32_t(end - first), host_first, host_end);
++    if (mprotect(g_base + host_first, size_t(host_end - host_first), PROT_READ | PROT_WRITE)) {
+         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
+         return false;
+     }
+@@ -102,8 +145,13 @@ void Decommit(uint32_t va, uint32_t size) {
+ #ifdef _WIN32
+     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
+ #else
+-    madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
+-    mprotect(g_base + first, size_t(end - first), PROT_NONE);
++    uint32_t host_first;
++    uint64_t host_end;
++    HostInnerRange(first, uint32_t(end - first), host_first, host_end);
++    if (host_end > host_first) {
++        madvise(g_base + host_first, size_t(host_end - host_first), MADV_DONTNEED);
++        mprotect(g_base + host_first, size_t(host_end - host_first), PROT_NONE);
++    }
+ #endif
+     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
+ }
