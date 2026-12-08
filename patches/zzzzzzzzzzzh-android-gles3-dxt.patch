@@ -618,9 +618,9 @@ index 098cea6..bdb7a64 100644
  #ifndef XBE_RENDER_THREAD
  #define XBE_RENDER_THREAD 1
  #endif
-+// Android: an EGL context is current on exactly one thread and the render worker in
-+// render_thread.cpp never calls SDL_GL_MakeCurrent, so draws stay on the title's thread.
-+#if defined(__ANDROID__)
++// OpenGL / EGL contexts are current on only one thread and render_thread.cpp
++// never calls SDL_GL_MakeCurrent, so non-Windows draws stay on the title's thread.
++#if !defined(_WIN32)
 +#undef XBE_RENDER_THREAD
 +#define XBE_RENDER_THREAD 0
 +#endif
