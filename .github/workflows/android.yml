@@ -280,7 +280,7 @@ jobs:
             echo "no aapt in the SDK build-tools to read the manifest back"; exit 1
           fi
           "${aapt}" dump badging "$apk" | grep -i 'uses-gl-es'
-          if ! "${aapt}" dump badging "$apk" | grep -qi "uses-gl-es:'0x0*30002'"; then
+          if ! "${aapt}" dump badging "$apk" | grep -qiE "uses-gl-es:[[:space:]]*'0x0*30002'"; then
             echo "the APK does not declare GL ES 3.2 (0x00030002) in its manifest"; exit 1
           fi
 
