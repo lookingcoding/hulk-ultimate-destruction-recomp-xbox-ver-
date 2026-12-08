@@ -27,10 +27,10 @@ index e524ec8..400685b 100644
 +                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 +                GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, srt.fbo);
 +                GLFN(BindFramebuffer)(GL_DRAW_FRAMEBUFFER, drt->fbo);
-+                if (count && src_rects_va && mem::IsCommitted(src_rects_va, count * 16)) {
-+                    const auto* sr = reinterpret_cast<const int32_t*>(mem::Host(src_rects_va));
-+                    const auto* dp = (dst_points_va && mem::IsCommitted(dst_points_va, count * 8))
-+                                         ? reinterpret_cast<const int32_t*>(mem::Host(dst_points_va))
++                if (count && src_rects_va && mem::Base() && mem::IsCommitted(src_rects_va)) {
++                    const auto* sr = reinterpret_cast<const int32_t*>(mem::Base() + src_rects_va);
++                    const auto* dp = (dst_points_va && mem::IsCommitted(dst_points_va))
++                                         ? reinterpret_cast<const int32_t*>(mem::Base() + dst_points_va)
 +                                         : nullptr;
 +                    for (uint32_t i = 0; i < count; ++i) {
 +                        int32_t sx0 = sr[i * 4 + 0], sy0 = sr[i * 4 + 1];
