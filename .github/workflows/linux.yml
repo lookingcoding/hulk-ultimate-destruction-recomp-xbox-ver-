@@ -87,12 +87,32 @@ jobs:
           usa_sha=$(grep -E '^sha1 *=' config/game_usa.toml | grep -oE '[0-9a-fA-F]{40}')
           strings "$appdir/usr/bin/game/HulkRecompiled" | grep -Fxq "$eu_sha" || { echo "HulkRecompiled missing full EU kImageSha1 ($eu_sha)"; exit 1; }
           strings "$appdir/usr/bin/game/HulkRecompiledUSA" | grep -Fxq "$usa_sha" || { echo "HulkRecompiledUSA missing full USA kImageSha1 ($usa_sha)"; exit 1; }
-          mkdir -p "$appdir/usr/bin/game/compiler"
+          mkdir -p "$appdir/usr/bin/game/compiler" "$appdir/usr/lib"
           cp -r "$BUILD_DIR/compiler/"* "$appdir/usr/bin/game/compiler/"
           rm -rf "$appdir/usr/bin/game/compiler/work"
+          # Bundle shared libraries needed by clang, ld.lld, and the runtime (excluding core glibc/libstdc++).
+          for bin in \
+            "$appdir/usr/bin/game/compiler/clang" \
+            "$appdir/usr/bin/game/compiler/ld.lld" \
+            "$appdir/usr/bin/game/compiler/xbe_recomp" \
+            "$appdir/usr/bin/game/HulkRecompiled" \
+            "$appdir/usr/bin/game/HulkRecompiledUSA"; do
+            [ -f "$bin" ] || continue
+            ldd "$bin" | awk '/=> \// {print $3}' | while read -r lib; do
+              base=$(basename "$lib")
+              case "$base" in
+                libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|libgcc_s.so*|libstdc++.so*|ld-linux*|libGL*.so*|libEGL*.so*|libX*.so*|libxcb*.so*|libwayland*.so*|libdrm.so*|libasound.so*|libpulse*.so*|libpipewire*.so*|libdbus*.so*)
+                  continue ;;
+              esac
+              [ -f "$appdir/usr/lib/$base" ] || cp -L "$lib" "$appdir/usr/lib/$base"
+            done
+          done
+          LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/clang" --version
+          LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/ld.lld" --version
           cat > "$appdir/AppRun" <<'EOF'
           #!/bin/sh
           # The loader checks beside APPIMAGE first for external overrides, else uses the bundled game/ inside APPDIR.
+          export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           exec "${APPDIR}/usr/bin/Hulk Recompiled" "$@"
           EOF
           chmod +x "$appdir/AppRun"
