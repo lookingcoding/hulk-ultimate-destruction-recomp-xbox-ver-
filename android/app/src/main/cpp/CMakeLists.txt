@@ -94,9 +94,10 @@ endif()
 # desktop the executable target writes kImageSha1 beside its build from the xbe; here it comes from the same config's
 # sha1, the way the SDK's Linux host does it when the xbe is not in the checkout (cmake/XbeRecomp.cmake).
 file(STRINGS "${HULK_ROOT}/config/game.toml" hulk_sha1_line REGEX "^sha1 *=")
-string(REGEX MATCH "[0-9a-fA-F]{40}" hulk_image_sha1 "${hulk_sha1_line}")
-if(NOT hulk_image_sha1)
-    message(FATAL_ERROR "config/game.toml has no 40-char hex sha1: the host cannot check the game files it loads")
+string(REGEX REPLACE "^sha1 *= *\"([0-9a-fA-F]+)\".*$" "\\1" hulk_image_sha1 "${hulk_sha1_line}")
+string(LENGTH "${hulk_image_sha1}" hulk_image_sha1_len)
+if(NOT hulk_image_sha1_len EQUAL 40)
+    message(FATAL_ERROR "config/game.toml has no 40-char hex sha1 (got '${hulk_image_sha1}'): the host cannot check the game files it loads")
 endif()
 set(HULK_XBE_HASH "${CMAKE_CURRENT_BINARY_DIR}/HulkRecompiled_xbe.cpp")
 file(CONFIGURE OUTPUT "${HULK_XBE_HASH}" CONTENT "extern const char kImageSha1[] = \"${hulk_image_sha1}\";\n")

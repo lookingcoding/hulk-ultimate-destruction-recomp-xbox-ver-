@@ -2,14 +2,15 @@ diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
 index d61d6f0..5857d47 100644
 --- a/cmake/XbeRecomp.cmake
 +++ b/cmake/XbeRecomp.cmake
-@@ -181,7 +181,10 @@ function(add_xbe_image target xbe config partitions game_dir)
+@@ -181,7 +181,11 @@ function(add_xbe_image target xbe config partitions game_dir)
          file(SHA1 ${xbe_file} xbe_sha1)
      else()
          file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/config/${config} _sha_line REGEX "^sha1 *=")
 -        string(REGEX MATCH "[0-9a-fA-F]+" xbe_sha1 "${_sha_line}")
-+        string(REGEX MATCH "[0-9a-fA-F]{40}" xbe_sha1 "${_sha_line}")
-+        if(NOT xbe_sha1)
-+            message(FATAL_ERROR "config/${config} has no 40-char hex sha1")
++        string(REGEX REPLACE "^sha1 *= *\"([0-9a-fA-F]+)\".*$" "\\1" xbe_sha1 "${_sha_line}")
++        string(LENGTH "${xbe_sha1}" _sha_len)
++        if(NOT _sha_len EQUAL 40)
++            message(FATAL_ERROR "config/${config} has no 40-char hex sha1 (got '${xbe_sha1}')")
 +        endif()
      endif()
      set(XBE_HASH ${CMAKE_CURRENT_BINARY_DIR}/${target}_xbe.cpp)
