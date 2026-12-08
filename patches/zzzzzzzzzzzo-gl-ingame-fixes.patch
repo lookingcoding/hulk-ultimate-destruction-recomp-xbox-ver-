@@ -1,0 +1,70 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index e524ec8..400685b 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -461,8 +461,7 @@ public:
+         if (!BuildVertices(as, nregs, verts, idx)) return;
+ 
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+-        glViewport(GLint(s.viewport.x), GLint(rt->h) - GLint(s.viewport.y + s.viewport.h),
+-                   GLsizei(s.viewport.w), GLsizei(s.viewport.h));
++        glViewport(0, 0, GLsizei(rt->w), GLsizei(rt->h));
+ 
+         if (s.scissor_count > 0) {
+             glEnable(GL_SCISSOR_TEST);
+@@ -599,6 +598,42 @@ public:
+ 
+     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,
+               uint32_t dst_points_va) override {
++        auto sit = targets_.find(src.data);
++        if (sit != targets_.end() && sit->second.fbo && dst.data) {
++            State fake{};
++            fake.rt = dst;
++            RenderTarget* drt = EnsureTarget(fake);
++            if (drt && drt->fbo) {
++                const RenderTarget& srt = sit->second;
++                glDisable(GL_SCISSOR_TEST);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, srt.fbo);
++                GLFN(BindFramebuffer)(GL_DRAW_FRAMEBUFFER, drt->fbo);
++                if (count && src_rects_va && mem::IsCommitted(src_rects_va, count * 16)) {
++                    const auto* sr = reinterpret_cast<const int32_t*>(mem::Host(src_rects_va));
++                    const auto* dp = (dst_points_va && mem::IsCommitted(dst_points_va, count * 8))
++                                         ? reinterpret_cast<const int32_t*>(mem::Host(dst_points_va))
++                                         : nullptr;
++                    for (uint32_t i = 0; i < count; ++i) {
++                        int32_t sx0 = sr[i * 4 + 0], sy0 = sr[i * 4 + 1];
++                        int32_t sx1 = sr[i * 4 + 2], sy1 = sr[i * 4 + 3];
++                        int32_t rw = sx1 - sx0, rh = sy1 - sy0;
++                        if (rw <= 0 || rh <= 0) continue;
++                        int32_t dx0 = dp ? dp[i * 2 + 0] : sx0;
++                        int32_t dy0 = dp ? dp[i * 2 + 1] : sy0;
++                        GLFN(BlitFramebuffer)(sx0, GLint(srt.h) - sy1, sx1, GLint(srt.h) - sy0,
++                                              dx0, GLint(drt->h) - (dy0 + rh), dx0 + rw, GLint(drt->h) - dy0,
++                                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                    }
++                } else {
++                    GLFN(BlitFramebuffer)(0, 0, GLint(srt.w), GLint(srt.h),
++                                          0, 0, GLint(drt->w), GLint(drt->h),
++                                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                }
++                GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
++                return;
++            }
++        }
+         CopySurfaceMemory(src, dst, count, src_rects_va, dst_points_va);
+     }
+ 
+@@ -609,8 +644,12 @@ public:
+         SDL_GetWindowSizeInPixels(win, &win_w, &win_h);
+ 
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         glDisable(GL_SCISSOR_TEST);
+         glDisable(GL_DEPTH_TEST);
++        glDisable(GL_STENCIL_TEST);
++        glDisable(GL_CULL_FACE);
++        glDisable(GL_POLYGON_OFFSET_FILL);
+         glDisable(GL_BLEND);
+         glViewport(0, 0, win_w, win_h);
+         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
