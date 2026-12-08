@@ -1,8 +1,24 @@
 diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
-index 6b3aa61..3780dd3 100644
+index 6b3aa61..9d7b58b 100644
 --- a/runtime/gpu/gl_backend.cpp
 +++ b/runtime/gpu/gl_backend.cpp
-@@ -212,10 +212,16 @@ constexpr const char* kGlslHead = "#version 330 core\n";
+@@ -143,6 +143,7 @@ struct GlProcs {
+     PFNGLGETUNIFORMBLOCKINDEXPROC GetUniformBlockIndex = nullptr;
+     PFNGLUNIFORMBLOCKBINDINGPROC UniformBlockBinding = nullptr;
+     PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus = nullptr;
++    PFNGLBLENDCOLORPROC BlendColor = nullptr;
+ 
+     bool Load() {
+         auto get = [](const char* name) { return SDL_GL_GetProcAddress(name); };
+@@ -194,6 +195,7 @@ struct GlProcs {
+         LOAD_GL(GetUniformBlockIndex);
+         LOAD_GL(UniformBlockBinding);
+         LOAD_GL(CheckFramebufferStatus);
++        LOAD_GL(BlendColor);
+ #undef LOAD_GL
+         return true;
+     }
+@@ -212,10 +214,16 @@ constexpr const char* kGlslHead = "#version 330 core\n";
  constexpr uint32_t kUniformBlockDraw = 0;      // DrawConstants
  constexpr uint32_t kUniformBlockVertex = 1;    // the title's vertex constants, c-96 and up
  
@@ -20,7 +36,7 @@ index 6b3aa61..3780dd3 100644
      GLuint fb_fbo = 0;
      GLuint fb_tex = 0;
      uint32_t w = 0;
-@@ -326,10 +332,12 @@ public:
+@@ -326,10 +334,12 @@ public:
          for (auto& [k, rt] : targets_) {
              if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
              if (rt.color) glDeleteTextures(1, &rt.color);
@@ -34,7 +50,7 @@ index 6b3aa61..3780dd3 100644
          for (auto& [k, tex] : textures_) {
              if (tex.id) glDeleteTextures(1, &tex.id);
          }
-@@ -397,39 +405,42 @@ public:
+@@ -397,39 +407,48 @@ public:
  
      void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                 uint32_t stencil) override {
@@ -84,10 +100,16 @@ index 6b3aa61..3780dd3 100644
  
 -        if (flags & 2) glEnable(GL_DEPTH_TEST);
 -        if (flags & 4) glEnable(GL_STENCIL_TEST);
++        if (diag_frame_ == 10 && diag_lines_ < 40) {
++            LOGI("gl: f-clear rt=%08X zs=%08X flags=%X col=%08X z=%.3f st=%u cnt=%u vp=%u,%u,%u,%u",
++                 s.rt.data, s.zs.data, flags, color, z, stencil, count,
++                 s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h);
++            diag_lines_++;
++        }
          if (count && rects) {
              glEnable(GL_SCISSOR_TEST);
              const auto* r = reinterpret_cast<const int32_t*>(rects);
-@@ -442,13 +453,22 @@ public:
+@@ -442,13 +461,22 @@ public:
              }
              glDisable(GL_SCISSOR_TEST);
          } else {
@@ -113,7 +135,7 @@ index 6b3aa61..3780dd3 100644
          if (!rt) return;
  
          Assembled as;
-@@ -476,13 +496,13 @@ public:
+@@ -476,13 +504,13 @@ public:
          bool points = as.topology == Topology::Points;
  
          // Depth
@@ -129,7 +151,17 @@ index 6b3aa61..3780dd3 100644
  
          // Colour write mask
          uint32_t cw = Simple(s, kMColorWriteEnable);
-@@ -499,7 +519,7 @@ public:
+@@ -492,6 +520,9 @@ public:
+         // Blend
+         if (Simple(s, kMBlendEnable)) {
+             glEnable(GL_BLEND);
++            uint32_t bc = Simple(s, kMBlendColor);
++            GLFN(BlendColor)(((bc >> 16) & 0xFF) / 255.0f, ((bc >> 8) & 0xFF) / 255.0f,
++                             (bc & 0xFF) / 255.0f, ((bc >> 24) & 0xFF) / 255.0f);
+             glBlendFunc(BlendFactor(Simple(s, kMSrcBlend)), BlendFactor(Simple(s, kMDestBlend)));
+             glBlendEquation(BlendOp(Simple(s, kMBlendOp)));
+         } else {
+@@ -499,7 +530,7 @@ public:
          }
  
          // Stencil
@@ -138,21 +170,28 @@ index 6b3aa61..3780dd3 100644
              glEnable(GL_STENCIL_TEST);
              glStencilMask(GLuint(Simple(s, kMStencilWriteMask) & 0xFF));
              glStencilFunc(CmpFunc(Simple(s, kMStencilFunc)), GLint(Simple(s, kMStencilRef) & 0xFF),
-@@ -595,6 +615,13 @@ public:
+@@ -595,6 +626,20 @@ public:
          } else {
              glDrawArrays(mode, 0, GLsizei(as.draw_count));
          }
-+        if (d.program && diag_3d_draws_ < 8) {
-+            GLenum err = glGetError();
-+            LOGI("gl: 3d draw #%u rt=%08X zs=%08X %ux%u zen=%u zf=%X zw=%u cull=%X blend=%u(%X/%X) cw=%X v=%u i=%u err=%X",
-+                 diag_3d_draws_++, s.rt.data, s.zs.data, rt->w, rt->h, s.rs[kRsZEnable], Simple(s, kMZFunc),
-+                 Simple(s, kMZWriteEnable), cull, Simple(s, kMBlendEnable), Simple(s, kMSrcBlend),
-+                 Simple(s, kMDestBlend), cw, as.vertex_count, uint32_t(idx.size()), err);
++        if (d.program && !diag_3d_seen_) {
++            diag_3d_seen_ = true;
++            diag_frame_ = 1;  // trace the next full frame
++        }
++        if (diag_frame_ == 10 && diag_lines_ < 40) {
++            uint8_t px[4] = {};
++            glReadPixels(GLint(rt->w / 2), GLint(rt->h / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
++            LOGI("gl: f-draw #%u rt=%08X zs=%08X prog=%d pre=%d ps=%d prim=%u strip=%d v=%u i=%u zen=%u zf=%X zw=%u sten=%u sc=%u at=%u bl=%u(%X/%X) t=%u,%u,%u,%u mid=%02X%02X%02X%02X",
++                 diag_lines_++, s.rt.data, s.zs.data, int(d.program), int(d.pretransformed), int(pk.programmable),
++                 prim, int(as.strip), as.vertex_count, uint32_t(idx.size()), s.rs[kRsZEnable], Simple(s, kMZFunc),
++                 Simple(s, kMZWriteEnable), s.rs[kRsStencilEnable], s.scissor_count, pk.alphatest,
++                 Simple(s, kMBlendEnable), Simple(s, kMSrcBlend), Simple(s, kMDestBlend),
++                 stages[0].id, stages[1].id, stages[2].id, stages[3].id, px[0], px[1], px[2], px[3]);
 +        }
      }
  
      void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,
-@@ -603,7 +630,7 @@ public:
+@@ -603,7 +648,7 @@ public:
          if (sit != targets_.end() && sit->second.fbo && dst.data) {
              State fake{};
              fake.rt = dst;
@@ -161,7 +200,21 @@ index 6b3aa61..3780dd3 100644
              if (drt && drt->fbo) {
                  const RenderTarget& srt = sit->second;
                  glDisable(GL_SCISSOR_TEST);
-@@ -683,6 +710,7 @@ public:
+@@ -656,6 +701,13 @@ public:
+         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+         glClear(GL_COLOR_BUFFER_BIT);
+ 
++        if (diag_frame_ == 10) {
++            LOGI("gl: f-present front=%08X found=%d", front.data,
++                 int(targets_.find(front.data) != targets_.end()));
++            diag_frame_ = 11;
++        } else if (diag_frame_ >= 1 && diag_frame_ < 10) {
++            diag_frame_++;
++        }
+         if (auto it = targets_.find(front.data); it != targets_.end() && it->second.fbo) {
+             const RenderTarget& rt = it->second;
+             GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, rt.fbo);
+@@ -683,6 +735,7 @@ public:
          }
  
          SDL_GL_SwapWindow(win);
@@ -169,7 +222,22 @@ index 6b3aa61..3780dd3 100644
          app::Pace();
      }
  
-@@ -932,9 +960,35 @@ private:
+@@ -879,7 +932,13 @@ private:
+         out[3] = 1.0f;
+         switch (el.format) {
+             case DXGI_FORMAT_R32G32B32A32_FLOAT: std::memcpy(out, p, 16); break;
+-            case DXGI_FORMAT_R32G32B32_FLOAT: std::memcpy(out, p, 12); break;
++            case DXGI_FORMAT_R32G32B32_FLOAT:
++                std::memcpy(out, p, 12);
++                if (decode == kDecodeFloat2H) {
++                    out[3] = out[2];
++                    out[2] = 0.0f;
++                }
++                break;
+             case DXGI_FORMAT_R32G32_FLOAT: std::memcpy(out, p, 8); break;
+             case DXGI_FORMAT_R32_FLOAT: std::memcpy(out, p, 4); break;
+             case DXGI_FORMAT_R32_UINT: {  // NORMPACKED3, 11:11:10 signed
+@@ -932,9 +991,35 @@ private:
          return true;
      }
  
@@ -206,7 +274,7 @@ index 6b3aa61..3780dd3 100644
          uint32_t w = width_, h = height_;
          if (s.rt.header) SurfaceSize(s.rt, w, h);
          else if (s.zs.header) SurfaceSize(s.zs, w, h);
-@@ -943,34 +997,42 @@ private:
+@@ -943,34 +1028,42 @@ private:
              h = height_;
          }
          auto& rt = targets_[key];
@@ -275,13 +343,40 @@ index 6b3aa61..3780dd3 100644
          return &rt;
      }
  
-@@ -1160,7 +1222,9 @@ private:
+@@ -1160,7 +1253,11 @@ private:
      std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
      std::unordered_map<uint64_t, GlProgram> progs_;
      std::unordered_map<uint32_t, RenderTarget> targets_;
 +    std::unordered_map<uint32_t, DepthTarget> depths_;
      std::unordered_map<uint32_t, CachedTex> textures_;
-+    uint32_t diag_3d_draws_ = 0;
++    bool diag_3d_seen_ = false;
++    int diag_frame_ = 0;
++    uint32_t diag_lines_ = 0;
  };
  
  }  // namespace
+diff --git a/runtime/gpu/glsl_shaders.cpp b/runtime/gpu/glsl_shaders.cpp
+index 207066e..d7fd554 100644
+--- a/runtime/gpu/glsl_shaders.cpp
++++ b/runtime/gpu/glsl_shaders.cpp
+@@ -50,7 +50,10 @@ layout(std140) uniform DC {
+ 
+ const char* kVsHelpers = R"(
+ vec4 mac_mul(vec4 a, vec4 b) {
+-    return (all(equal(a, vec4(0.0))) || all(equal(b, vec4(0.0)))) ? vec4(0.0) : a * b;
++    return vec4((a.x == 0.0 || b.x == 0.0) ? 0.0 : a.x * b.x,
++                (a.y == 0.0 || b.y == 0.0) ? 0.0 : a.y * b.y,
++                (a.z == 0.0 || b.z == 0.0) ? 0.0 : a.z * b.z,
++                (a.w == 0.0 || b.w == 0.0) ? 0.0 : a.w * b.w);
+ }
+ int mac_arl(float v) { return int(floor(v + 1e-3)); }
+ // magnitude clamped between 1 / 2^64 and 2^64, sign kept
+@@ -178,7 +181,7 @@ std::string MacExpr(uint32_t op, const std::string& a, const std::string& b, con
+         case 5: return "vec4(dot(" + a + ".xyz, " + b + ".xyz))";
+         case 6: return "vec4(dot(vec4(" + a + ".xyz, 1.0), " + b + "))";
+         case 7: return "vec4(dot(" + a + ", " + b + "))";
+-        case 8: return "vec4(1.0, " + a + ".y * " + b + ".y, " + a + ".z, " + a + ".w)";
++        case 8: return "vec4(1.0, " + a + ".y * " + b + ".y, " + a + ".z, " + b + ".w)";
+         case 9: return "min(" + a + ", " + b + ")";
+         case 10: return "max(" + a + ", " + b + ")";
+         case 11: return "vec4(lessThan(" + a + ", " + b + "))";
