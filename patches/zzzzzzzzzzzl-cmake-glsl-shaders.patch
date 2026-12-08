@@ -1,0 +1,12 @@
+diff --git a/cmake/XbeRecomp.cmake b/cmake/XbeRecomp.cmake
+index 1b824a8..8208f03 100644
+--- a/cmake/XbeRecomp.cmake
++++ b/cmake/XbeRecomp.cmake
+@@ -118,6 +118,7 @@ set_source_files_properties(
+     ${XBE_SDK_DIR}/runtime/app/main.cpp
+     ${XBE_SDK_DIR}/runtime/app/settings.cpp
+     ${XBE_SDK_DIR}/runtime/gpu/gl_backend.cpp
++    ${XBE_SDK_DIR}/runtime/gpu/glsl_shaders.cpp
+     PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+ 
+ # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
