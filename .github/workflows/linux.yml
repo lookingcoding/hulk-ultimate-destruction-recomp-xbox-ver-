@@ -109,6 +109,26 @@ jobs:
           done
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/clang" --version
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/ld.lld" --version
+          # Smoke-test compiling and linking a dummy game file with the exact flags game_code.cpp uses.
+          smoke_dir="$BUILD_DIR/compiler-smoke"
+          rm -rf "$smoke_dir" && mkdir -p "$smoke_dir"
+          cat > "$smoke_dir/test_game.cpp" <<'EOF'
+          #include "cpu/x86_ops.h"
+          const X86FuncMapping X86FuncMappings[] = {{0, nullptr}};
+          const uint32_t X86Continuations[] = {0};
+          const uint32_t X86CodeBase = 0x10000, X86CodeEnd = 0x20000, X86EntryPoint = 0x10000;
+          X86_FUNC(__imp__sub_00010000) { (void)ctx; (void)base; }
+          X86_WEAK_FUNC(sub_00010000, __imp__sub_00010000)
+          EOF
+          LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/clang" \
+            -std=c++20 -O2 -fPIC -fno-strict-aliasing -nostdinc -nostdinc++ -w -DX86_GAME_CODE \
+            -I"$appdir/usr/bin/game/compiler/include" \
+            -isystem "$appdir/usr/bin/game/compiler/include/freestanding" \
+            -c "$smoke_dir/test_game.cpp" -o "$smoke_dir/test_game.o"
+          LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/ld.lld" \
+            -shared --allow-shlib-undefined -o "$smoke_dir/libtest_game.so" "$smoke_dir/test_game.o"
+          nm -D "$smoke_dir/libtest_game.so" | grep -q " X86FuncMappings$"
+          rm -rf "$smoke_dir"
           cat > "$appdir/AppRun" <<'EOF'
           #!/bin/sh
           # The loader checks beside APPIMAGE first for external overrides, else uses the bundled game/ inside APPDIR.

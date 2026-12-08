@@ -1,0 +1,29 @@
+diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
+index 7413a0f..e0c5353 100644
+--- a/runtime/app/game_code.cpp
++++ b/runtime/app/game_code.cpp
+@@ -1001,8 +1001,9 @@ bool BuildSo(const GameFiles& game, const std::string& xbe_name, const std::stri
+         return false;
+     }
+ 
+-    std::vector<std::string> link_cmd{cxx, "-shared", "-fuse-ld=lld", "-Wl,--allow-shlib-undefined", "-o",
+-                                      so_out.string()};
++    std::string lld = "ld.lld";
++    if (fs::exists(compiler / "ld.lld")) lld = (compiler / "ld.lld").string();
++    std::vector<std::string> link_cmd{lld, "-shared", "--allow-shlib-undefined", "-o", so_out.string()};
+     link_cmd.insert(link_cmd.end(), objs.begin(), objs.end());
+     if (!RunProcess(link_cmd)) {
+         LOGE("Game code: linking %s failed", so_out.string().c_str());
+diff --git a/runtime/cpu/x86_ops.h b/runtime/cpu/x86_ops.h
+index 09562e7..fa64bd0 100644
+--- a/runtime/cpu/x86_ops.h
++++ b/runtime/cpu/x86_ops.h
+@@ -23,7 +23,7 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
+ 
+ // The recompiled code is built on the player's PC into a DLL beside the executable (app/game_code.cpp). The executable
+ // exports the runtime and its overrides, which the DLL imports; a function with no override links to its body.
+-#ifdef X86_GAME_CODE
++#if defined(X86_GAME_CODE) && defined(_WIN32)
+ #define X86_HOST_API __declspec(dllimport)
+ #define X86_HOST_EXPORT
+ #define X86_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
