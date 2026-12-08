@@ -1,0 +1,277 @@
+diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
+index 24baf74..015d02e 100644
+--- a/runtime/app/main.cpp
++++ b/runtime/app/main.cpp
+@@ -683,7 +683,11 @@ int app::HostMain(int argc, char** argv) {
+     std::string title = app::Narrow(app::kGame.title);
+     if (app::Instance()) title += " [" + std::to_string(app::Instance()) + "]";
+     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+-    if (app::kGame.background_test && app::kGame.background_test()) flags |= SDL_WINDOW_HIDDEN;
++    if (app::kGame.background_test && app::kGame.background_test()) {
++        flags |= SDL_WINDOW_HIDDEN;
++    } else if (app::Get().display_mode != app::DisplayMode::Windowed) {
++        flags |= SDL_WINDOW_FULLSCREEN;
++    }
+     app::g_window = SDL_CreateWindow(title.c_str(), int(out.width), int(out.height), flags);
+     if (!app::g_window) {
+         LOGE("SDL_CreateWindow failed: %s", SDL_GetError());
+diff --git a/runtime/core/input.cpp b/runtime/core/input.cpp
+index 96e2741..8a717aa 100644
+--- a/runtime/core/input.cpp
++++ b/runtime/core/input.cpp
+@@ -45,9 +45,16 @@ void UpdatePads() {
+     uint64_t now = SDL_GetTicks();
+     if (!g_sdl || now == last) return;
+     last = now;
++#ifdef _WIN32
+     SDL_PumpEvents();
+     SDL_Event e;
+     while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1) {
++#else
++    // On non-Windows hosts the main thread pumps SDL events for the window, keyboard, and mouse:
++    // only pull gamepad hotplug events here so we never steal KEY_UP / mouse / window events.
++    SDL_Event e;
++    while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED) == 1) {
++#endif
+         if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
+         else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) RemovePad(e.gdevice.which);
+     }
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index ad69cf6..3fbdbee 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -216,6 +216,8 @@ constexpr uint32_t kUniformBlockVertex = 1;    // the title's vertex constants,
+ 
+ struct DepthTarget {
+     GLuint rbo = 0;
++    uint32_t gw = 0;
++    uint32_t gh = 0;
+     uint32_t w = 0;
+     uint32_t h = 0;
+ };
+@@ -226,6 +228,8 @@ struct RenderTarget {
+     GLuint attached_depth = 0;
+     GLuint fb_fbo = 0;
+     GLuint fb_tex = 0;
++    uint32_t gw = 0;
++    uint32_t gh = 0;
+     uint32_t w = 0;
+     uint32_t h = 0;
+ };
+@@ -387,6 +391,8 @@ public:
+         LOGR("gl: context: %s", version ? version : "unknown");
+ #endif
+         s3tc_ = ProbeS3tc();
++        scale_ = app::RenderScale(height_);
++        LOGI("gl: %ux%u guest, render scale %.3f", width_, height_, scale_);
+ 
+         GLFN(GenVertexArrays)(1, &vao_);
+         GLFN(GenBuffers)(1, &vbo_);
+@@ -443,11 +449,16 @@ public:
+         }
+         if (!mask) return;
+ 
++        const float sx = rt->gw ? float(rt->w) / float(rt->gw) : 1.0f;
++        const float sy = rt->gh ? float(rt->h) / float(rt->gh) : 1.0f;
+         if (count && rects) {
+             glEnable(GL_SCISSOR_TEST);
+             const auto* r = reinterpret_cast<const int32_t*>(rects);
+             for (uint32_t i = 0; i < count; ++i) {
+-                int32_t x1 = r[i * 4 + 0], y1 = r[i * 4 + 1], x2 = r[i * 4 + 2], y2 = r[i * 4 + 3];
++                int32_t x1 = int32_t(std::lround(r[i * 4 + 0] * sx));
++                int32_t y1 = int32_t(std::lround(r[i * 4 + 1] * sy));
++                int32_t x2 = int32_t(std::lround(r[i * 4 + 2] * sx));
++                int32_t y2 = int32_t(std::lround(r[i * 4 + 3] * sy));
+                 if (x2 > x1 && y2 > y1) {
+                     glScissor(x1, int32_t(rt->h) - y2, x2 - x1, y2 - y1);
+                     glClear(mask);
+@@ -456,9 +467,13 @@ public:
+             glDisable(GL_SCISSOR_TEST);
+         } else {
+             const auto& v = s.viewport;
+-            if (v.w > 0 && v.h > 0 && (v.x > 0 || v.y > 0 || v.w < rt->w || v.h < rt->h)) {
++            if (v.w > 0 && v.h > 0 && (v.x > 0 || v.y > 0 || v.w < rt->gw || v.h < rt->gh)) {
++                int32_t vx = int32_t(std::lround(v.x * sx));
++                int32_t vy = int32_t(std::lround(v.y * sy));
++                int32_t vw = std::max(0, int32_t(std::lround(v.w * sx)));
++                int32_t vh = std::max(0, int32_t(std::lround(v.h * sy)));
+                 glEnable(GL_SCISSOR_TEST);
+-                glScissor(int32_t(v.x), int32_t(rt->h) - int32_t(v.y + v.h), GLsizei(v.w), GLsizei(v.h));
++                glScissor(vx, int32_t(rt->h) - (vy + vh), vw, vh);
+                 glClear(mask);
+                 glDisable(GL_SCISSOR_TEST);
+             } else {
+@@ -487,9 +502,13 @@ public:
+         glViewport(0, 0, GLsizei(rt->w), GLsizei(rt->h));
+ 
+         if (s.scissor_count > 0) {
++            const float sx = rt->gw ? float(rt->w) / float(rt->gw) : 1.0f;
++            const float sy = rt->gh ? float(rt->h) / float(rt->gh) : 1.0f;
+             glEnable(GL_SCISSOR_TEST);
+-            int32_t x1 = int32_t(s.scissors[0]), y1 = int32_t(s.scissors[1]);
+-            int32_t x2 = int32_t(s.scissors[2]), y2 = int32_t(s.scissors[3]);
++            int32_t x1 = int32_t(std::lround(int32_t(s.scissors[0]) * sx));
++            int32_t y1 = int32_t(std::lround(int32_t(s.scissors[1]) * sy));
++            int32_t x2 = int32_t(std::lround(int32_t(s.scissors[2]) * sx));
++            int32_t y2 = int32_t(std::lround(int32_t(s.scissors[3]) * sy));
+             glScissor(x1, int32_t(rt->h) - y2, std::max(0, x2 - x1), std::max(0, y2 - y1));
+         } else {
+             glDisable(GL_SCISSOR_TEST);
+@@ -582,7 +601,8 @@ public:
+             glstages[i].height = stages[i].height;
+         }
+         DrawConstants c;
+-        FillGlslConstants(s, as, d, pk, glstages, rt->w, rt->h, c);
++        FillGlslConstants(s, as, d, pk, glstages, rt->gw, rt->gh, c);
++        if (points) c.surf[3] = scale_;
+         UploadConstants(c, s);
+ 
+         GLFN(UseProgram)(prog->id);
+@@ -640,6 +660,10 @@ public:
+                     const auto* dp = (dst_points_va && mem::IsCommitted(dst_points_va))
+                                          ? reinterpret_cast<const int32_t*>(mem::Base() + dst_points_va)
+                                          : nullptr;
++                    const float ssx = srt.gw ? float(srt.w) / float(srt.gw) : 1.0f;
++                    const float ssy = srt.gh ? float(srt.h) / float(srt.gh) : 1.0f;
++                    const float dsx = drt->gw ? float(drt->w) / float(drt->gw) : 1.0f;
++                    const float dsy = drt->gh ? float(drt->h) / float(drt->gh) : 1.0f;
+                     for (uint32_t i = 0; i < count; ++i) {
+                         int32_t sx0 = sr[i * 4 + 0], sy0 = sr[i * 4 + 1];
+                         int32_t sx1 = sr[i * 4 + 2], sy1 = sr[i * 4 + 3];
+@@ -647,9 +671,13 @@ public:
+                         if (rw <= 0 || rh <= 0) continue;
+                         int32_t dx0 = dp ? dp[i * 2 + 0] : sx0;
+                         int32_t dy0 = dp ? dp[i * 2 + 1] : sy0;
+-                        GLFN(BlitFramebuffer)(sx0, GLint(srt.h) - sy1, sx1, GLint(srt.h) - sy0,
+-                                              dx0, GLint(drt->h) - (dy0 + rh), dx0 + rw, GLint(drt->h) - dy0,
+-                                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                        GLint bx0 = GLint(std::lround(sx0 * ssx)), by0 = GLint(std::lround(sy0 * ssy));
++                        GLint bx1 = GLint(std::lround(sx1 * ssx)), by1 = GLint(std::lround(sy1 * ssy));
++                        GLint bdx0 = GLint(std::lround(dx0 * dsx)), bdy0 = GLint(std::lround(dy0 * dsy));
++                        GLint bdx1 = GLint(std::lround((dx0 + rw) * dsx)), bdy1 = GLint(std::lround((dy0 + rh) * dsy));
++                        GLFN(BlitFramebuffer)(bx0, GLint(srt.h) - by1, bx1, GLint(srt.h) - by0,
++                                              bdx0, GLint(drt->h) - bdy1, bdx1, GLint(drt->h) - bdy0,
++                                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                     }
+                 } else {
+                     GLFN(BlitFramebuffer)(0, 0, GLint(srt.w), GLint(srt.h),
+@@ -709,6 +737,7 @@ public:
+ 
+         SDL_GL_SwapWindow(win);
+         g_visible_presents.fetch_add(1, std::memory_order_relaxed);
++        ApplySettings();
+         app::Pace();
+     }
+ 
+@@ -964,15 +993,37 @@ private:
+         return true;
+     }
+ 
+-    DepthTarget* EnsureDepth(const Surface& zs, uint32_t fallback_w, uint32_t fallback_h) {
++    void ApplySettings() {
++        float want = app::RenderScale(height_);
++        if (std::fabs(want - scale_) > 1e-4f) {
++            glFinish();
++            for (auto& [k, rt] : targets_) {
++                if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
++                if (rt.color) glDeleteTextures(1, &rt.color);
++                if (rt.fb_fbo) GLFN(DeleteFramebuffers)(1, &rt.fb_fbo);
++                if (rt.fb_tex) glDeleteTextures(1, &rt.fb_tex);
++            }
++            targets_.clear();
++            for (auto& [k, ds] : depths_) {
++                if (ds.rbo) GLFN(DeleteRenderbuffers)(1, &ds.rbo);
++            }
++            depths_.clear();
++            scale_ = want;
++            LOGI("gl: render scale changed to %.3f", scale_);
++        }
++    }
++
++    DepthTarget* EnsureDepth(const Surface& zs, uint32_t fallback_gw, uint32_t fallback_gh) {
+         if (!zs.data) return nullptr;
+         uint32_t key = mem::VirtualFromPhysical(zs.data);
+-        uint32_t w = fallback_w, h = fallback_h;
+-        if (zs.header) SurfaceSize(zs, w, h);
+-        if (!w || !h) {
+-            w = fallback_w ? fallback_w : width_;
+-            h = fallback_h ? fallback_h : height_;
++        uint32_t gw = fallback_gw, gh = fallback_gh;
++        if (zs.header) SurfaceSize(zs, gw, gh);
++        if (!gw || !gh) {
++            gw = fallback_gw ? fallback_gw : width_;
++            gh = fallback_gh ? fallback_gh : height_;
+         }
++        uint32_t w = std::max(1u, uint32_t(std::lround(gw * scale_)));
++        uint32_t h = std::max(1u, uint32_t(std::lround(gh * scale_)));
+         auto& ds = depths_[key];
+         if (ds.rbo && ds.w == w && ds.h == h) return &ds;
+         if (ds.rbo) {
+@@ -982,6 +1033,8 @@ private:
+             }
+             GLFN(DeleteRenderbuffers)(1, &ds.rbo);
+         }
++        ds.gw = gw;
++        ds.gh = gh;
+         ds.w = w;
+         ds.h = h;
+         GLFN(GenRenderbuffers)(1, &ds.rbo);
+@@ -995,13 +1048,15 @@ private:
+         uint32_t raw = s.rt.data ? s.rt.data : s.zs.data;
+         if (!raw) return nullptr;
+         uint32_t key = mem::VirtualFromPhysical(raw);
+-        uint32_t w = width_, h = height_;
+-        if (s.rt.header) SurfaceSize(s.rt, w, h);
+-        else if (s.zs.header) SurfaceSize(s.zs, w, h);
+-        if (!w || !h) {
+-            w = width_;
+-            h = height_;
++        uint32_t gw = width_, gh = height_;
++        if (s.rt.header) SurfaceSize(s.rt, gw, gh);
++        else if (s.zs.header) SurfaceSize(s.zs, gw, gh);
++        if (!gw || !gh) {
++            gw = width_;
++            gh = height_;
+         }
++        uint32_t w = std::max(1u, uint32_t(std::lround(gw * scale_)));
++        uint32_t h = std::max(1u, uint32_t(std::lround(gh * scale_)));
+         auto& rt = targets_[key];
+         if (!rt.fbo || rt.w != w || rt.h != h) {
+             if (rt.fbo) {
+@@ -1010,6 +1065,8 @@ private:
+                 if (rt.fb_fbo) { GLFN(DeleteFramebuffers)(1, &rt.fb_fbo); rt.fb_fbo = 0; }
+                 if (rt.fb_tex) { glDeleteTextures(1, &rt.fb_tex); rt.fb_tex = 0; }
+             }
++            rt.gw = gw;
++            rt.gh = gh;
+             rt.w = w;
+             rt.h = h;
+             rt.attached_depth = 0;
+@@ -1028,7 +1085,7 @@ private:
+ 
+         GLuint want_depth = 0;
+         if (attach_depth && s.zs.data) {
+-            if (DepthTarget* ds = EnsureDepth(s.zs, rt.w, rt.h)) {
++            if (DepthTarget* ds = EnsureDepth(s.zs, rt.gw, rt.gh)) {
+                 if (ds->w == rt.w && ds->h == rt.h) want_depth = ds->rbo;
+             }
+         }
+@@ -1053,8 +1110,8 @@ private:
+             b.info.kind = kTex2D;
+             b.info.flags |= kTexTarget;
+             b.info.rect = d.linear ? 1 : 0;
+-            b.width = tit->second.w;
+-            b.height = tit->second.h;
++            b.width = tit->second.gw;
++            b.height = tit->second.gh;
+             if (&tit->second == current) {
+                 RenderTarget& crt = tit->second;
+                 if (!crt.fb_fbo) {
+@@ -1224,6 +1281,7 @@ private:
+ #endif
+     bool s3tc_ = false;
+     uint32_t width_ = 640, height_ = 480;
++    float scale_ = 1.0f;
+     GLuint vao_ = 0, vbo_ = 0, ibo_ = 0;
+     GLuint ubo_dc_ = 0, ubo_vc_ = 0;
+     std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
