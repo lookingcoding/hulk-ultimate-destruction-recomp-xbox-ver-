@@ -1,5 +1,5 @@
 diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
-index 6b3aa61..a4844e9 100644
+index 6b3aa61..df16eb6 100644
 --- a/runtime/gpu/gl_backend.cpp
 +++ b/runtime/gpu/gl_backend.cpp
 @@ -143,6 +143,7 @@ struct GlProcs {
@@ -170,7 +170,7 @@ index 6b3aa61..a4844e9 100644
              glEnable(GL_STENCIL_TEST);
              glStencilMask(GLuint(Simple(s, kMStencilWriteMask) & 0xFF));
              glStencilFunc(CmpFunc(Simple(s, kMStencilFunc)), GLint(Simple(s, kMStencilRef) & 0xFF),
-@@ -595,17 +626,56 @@ public:
+@@ -595,17 +626,77 @@ public:
          } else {
              glDrawArrays(mode, 0, GLsizei(as.draw_count));
          }
@@ -195,10 +195,31 @@ index 6b3aa61..a4844e9 100644
 +                     diag_last_mid_[0], diag_last_mid_[1], diag_last_mid_[2], diag_last_mid_[3],
 +                     px[0], px[1], px[2], px[3]);
 +                if (now_black && was_nonblack) {
-+                    LOGI("gl: f-culprit #%u regs=%04X light=%X tf=%08X tm=%08X cnt=%X fabcd=%08X fefg=%08X pc0=%08X pc16=%08X ff0=%u/%u/%u/%u/%u/%u",
++                    LOGI("gl: f-culprit #%u regs=%04X light=%X tf=%08X tm=%08X cnt=%X fabcd=%08X fefg=%08X pc0=%08X pc16=%08X err=%X",
 +                         idx_n, as.regs, d.fixed.light, s.rs[kRsTextureFactor], pk.tex_modes, pk.count,
-+                         pk.final_abcd, pk.final_efg, Simple(s, kMPsConstant0), Simple(s, kMPsFinalConstant0),
-+                         pk.ff[0][0], pk.ff[0][1], pk.ff[0][2], pk.ff[0][4], pk.ff[0][5], pk.ff[0][6]);
++                         pk.final_abcd, pk.final_efg, Simple(s, kMPsConstant0), Simple(s, kMPsFinalConstant0), glGetError());
++                    if (s.rt.data == diag_main_rt_ && !diag_dumped_fs_) {
++                        diag_dumped_fs_ = true;
++                        for (int st = 0; st < 2; ++st) {
++                            LOGI("gl: f-stage%d id=%u %ux%u kind=%u rect=%u flags=%X", st, stages[st].id,
++                                 stages[st].width, stages[st].height, stages[st].info.kind, stages[st].info.rect,
++                                 stages[st].info.flags);
++                        }
++                        if (verts.size() >= nregs * 4) {
++                            for (uint32_t vi = 0; vi < std::min<uint32_t>(as.vertex_count, 4); ++vi) {
++                                const float* vp = &verts[size_t(vi) * nregs * 4];
++                                LOGI("gl: f-vert%u v0=(%.1f,%.1f,%.3f,%.3f) r1=(%.2f,%.2f,%.2f,%.2f) r2=(%.2f,%.2f,%.2f,%.2f)",
++                                     vi, vp[0], vp[1], vp[2], vp[3],
++                                     nregs > 1 ? vp[4] : 0.f, nregs > 1 ? vp[5] : 0.f, nregs > 1 ? vp[6] : 0.f, nregs > 1 ? vp[7] : 0.f,
++                                     nregs > 2 ? vp[8] : 0.f, nregs > 2 ? vp[9] : 0.f, nregs > 2 ? vp[10] : 0.f, nregs > 2 ? vp[11] : 0.f);
++                            }
++                        }
++                        std::string fs = GlslFragment(s, pk);
++                        size_t pos = fs.find("void main()");
++                        if (pos != std::string::npos) {
++                            LOGI("gl: f-fs:\n%s", fs.c_str() + pos);
++                        }
++                    }
 +                }
 +                diag_lines_++;
 +            }
@@ -229,7 +250,24 @@ index 6b3aa61..a4844e9 100644
                  glDisable(GL_SCISSOR_TEST);
                  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
                  GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, srt.fbo);
-@@ -656,6 +726,19 @@ public:
+@@ -631,6 +722,16 @@ public:
+                                           0, 0, GLint(drt->w), GLint(drt->h),
+                                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                 }
++                if (diag_frame_ == 180) {
++                    uint8_t spx[4] = {}, dpx[4] = {};
++                    GLFN(BindFramebuffer)(GL_FRAMEBUFFER, srt.fbo);
++                    glReadPixels(GLint(srt.w / 2), GLint(srt.h / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, spx);
++                    GLFN(BindFramebuffer)(GL_FRAMEBUFFER, drt->fbo);
++                    glReadPixels(GLint(drt->w / 2), GLint(drt->h / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, dpx);
++                    LOGI("gl: f-copy-res src=%ux%u(%02X%02X%02X%02X) dst=%ux%u(%02X%02X%02X%02X) sr_va=%08X dp_va=%08X",
++                         srt.w, srt.h, spx[0], spx[1], spx[2], spx[3],
++                         drt->w, drt->h, dpx[0], dpx[1], dpx[2], dpx[3], src_rects_va, dst_points_va);
++                }
+                 GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+                 return;
+             }
+@@ -656,6 +757,19 @@ public:
          glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
          glClear(GL_COLOR_BUFFER_BIT);
  
@@ -249,7 +287,7 @@ index 6b3aa61..a4844e9 100644
          if (auto it = targets_.find(front.data); it != targets_.end() && it->second.fbo) {
              const RenderTarget& rt = it->second;
              GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, rt.fbo);
-@@ -683,6 +766,7 @@ public:
+@@ -683,6 +797,7 @@ public:
          }
  
          SDL_GL_SwapWindow(win);
@@ -257,7 +295,7 @@ index 6b3aa61..a4844e9 100644
          app::Pace();
      }
  
-@@ -879,7 +963,13 @@ private:
+@@ -879,7 +994,13 @@ private:
          out[3] = 1.0f;
          switch (el.format) {
              case DXGI_FORMAT_R32G32B32A32_FLOAT: std::memcpy(out, p, 16); break;
@@ -272,7 +310,7 @@ index 6b3aa61..a4844e9 100644
              case DXGI_FORMAT_R32G32_FLOAT: std::memcpy(out, p, 8); break;
              case DXGI_FORMAT_R32_FLOAT: std::memcpy(out, p, 4); break;
              case DXGI_FORMAT_R32_UINT: {  // NORMPACKED3, 11:11:10 signed
-@@ -932,9 +1022,35 @@ private:
+@@ -932,9 +1053,35 @@ private:
          return true;
      }
  
@@ -309,7 +347,7 @@ index 6b3aa61..a4844e9 100644
          uint32_t w = width_, h = height_;
          if (s.rt.header) SurfaceSize(s.rt, w, h);
          else if (s.zs.header) SurfaceSize(s.zs, w, h);
-@@ -943,34 +1059,42 @@ private:
+@@ -943,34 +1090,42 @@ private:
              h = height_;
          }
          auto& rt = targets_[key];
@@ -378,13 +416,14 @@ index 6b3aa61..a4844e9 100644
          return &rt;
      }
  
-@@ -1160,7 +1284,15 @@ private:
+@@ -1160,7 +1315,16 @@ private:
      std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
      std::unordered_map<uint64_t, GlProgram> progs_;
      std::unordered_map<uint32_t, RenderTarget> targets_;
 +    std::unordered_map<uint32_t, DepthTarget> depths_;
      std::unordered_map<uint32_t, CachedTex> textures_;
 +    bool diag_3d_seen_ = false;
++    bool diag_dumped_fs_ = false;
 +    int diag_frame_ = 0;
 +    uint32_t diag_lines_ = 0;
 +    uint32_t diag_draw_idx_ = 0;
