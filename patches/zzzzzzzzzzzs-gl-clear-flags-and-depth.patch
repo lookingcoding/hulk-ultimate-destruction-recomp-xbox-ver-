@@ -1,0 +1,287 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index 6b3aa61..3780dd3 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -212,10 +212,16 @@ constexpr const char* kGlslHead = "#version 330 core\n";
+ constexpr uint32_t kUniformBlockDraw = 0;      // DrawConstants
+ constexpr uint32_t kUniformBlockVertex = 1;    // the title's vertex constants, c-96 and up
+ 
++struct DepthTarget {
++    GLuint rbo = 0;
++    uint32_t w = 0;
++    uint32_t h = 0;
++};
++
+ struct RenderTarget {
+     GLuint fbo = 0;
+     GLuint color = 0;
+-    GLuint depth = 0;
++    GLuint attached_depth = 0;
+     GLuint fb_fbo = 0;
+     GLuint fb_tex = 0;
+     uint32_t w = 0;
+@@ -326,10 +332,12 @@ public:
+         for (auto& [k, rt] : targets_) {
+             if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             if (rt.color) glDeleteTextures(1, &rt.color);
+-            if (rt.depth) GLFN(DeleteRenderbuffers)(1, &rt.depth);
+             if (rt.fb_fbo) GLFN(DeleteFramebuffers)(1, &rt.fb_fbo);
+             if (rt.fb_tex) glDeleteTextures(1, &rt.fb_tex);
+         }
++        for (auto& [k, ds] : depths_) {
++            if (ds.rbo) GLFN(DeleteRenderbuffers)(1, &ds.rbo);
++        }
+         for (auto& [k, tex] : textures_) {
+             if (tex.id) glDeleteTextures(1, &tex.id);
+         }
+@@ -397,39 +405,42 @@ public:
+ 
+     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
+                uint32_t stencil) override {
+-        RenderTarget* rt = EnsureTarget(s);
++        const bool clear_color = (flags & kClearTarget) != 0;
++        const bool clear_z = (flags & kClearZ) != 0;
++        const bool clear_s = (flags & kClearStencil) != 0;
++        RenderTarget* rt = EnsureTarget(s, clear_z || clear_s);
+         if (!rt) return;
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+         glDisable(GL_SCISSOR_TEST);
+ 
+         GLbitfield mask = 0;
+-        if (flags & 1) {  // D3DCLEAR_TARGET
++        if (clear_color) {
+             float a = ((color >> 24) & 0xFF) / 255.0f;
+             float r = ((color >> 16) & 0xFF) / 255.0f;
+             float g = ((color >> 8) & 0xFF) / 255.0f;
+             float b = (color & 0xFF) / 255.0f;
+             glClearColor(r, g, b, a);
+-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++            uint8_t cm = uint8_t((flags & kClearTarget) >> 4);
++            glColorMask((cm & 1) ? GL_TRUE : GL_FALSE, (cm & 2) ? GL_TRUE : GL_FALSE,
++                        (cm & 4) ? GL_TRUE : GL_FALSE, (cm & 8) ? GL_TRUE : GL_FALSE);
+             mask |= GL_COLOR_BUFFER_BIT;
+         }
+-        if (flags & 2) {  // D3DCLEAR_ZBUFFER
++        if (clear_z && rt->attached_depth) {
+             glDepthMask(GL_TRUE);
+ #if defined(XBE_GLES)
+-            glClearDepthf(z);  // ES only has the float form
++            glClearDepthf(std::clamp(z, 0.0f, 1.0f));  // ES only has the float form
+ #else
+-            glClearDepth(double(z));
++            glClearDepth(double(std::clamp(z, 0.0f, 1.0f)));
+ #endif
+             mask |= GL_DEPTH_BUFFER_BIT;
+         }
+-        if (flags & 4) {  // D3DCLEAR_STENCIL
+-            glClearStencil(GLint(stencil));
++        if (clear_s && rt->attached_depth) {
++            glClearStencil(GLint(stencil & 0xFF));
+             glStencilMask(0xFF);
+             mask |= GL_STENCIL_BUFFER_BIT;
+         }
+         if (!mask) return;
+ 
+-        if (flags & 2) glEnable(GL_DEPTH_TEST);
+-        if (flags & 4) glEnable(GL_STENCIL_TEST);
+         if (count && rects) {
+             glEnable(GL_SCISSOR_TEST);
+             const auto* r = reinterpret_cast<const int32_t*>(rects);
+@@ -442,13 +453,22 @@ public:
+             }
+             glDisable(GL_SCISSOR_TEST);
+         } else {
+-            glViewport(0, 0, GLsizei(rt->w), GLsizei(rt->h));
+-            glClear(mask);
++            const auto& v = s.viewport;
++            if (v.w > 0 && v.h > 0 && (v.x > 0 || v.y > 0 || v.w < rt->w || v.h < rt->h)) {
++                glEnable(GL_SCISSOR_TEST);
++                glScissor(int32_t(v.x), int32_t(rt->h) - int32_t(v.y + v.h), GLsizei(v.w), GLsizei(v.h));
++                glClear(mask);
++                glDisable(GL_SCISSOR_TEST);
++            } else {
++                glViewport(0, 0, GLsizei(rt->w), GLsizei(rt->h));
++                glClear(mask);
++            }
+         }
+     }
+ 
+     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+-        RenderTarget* rt = EnsureTarget(s);
++        const bool need_ds = s.rs[kRsZEnable] != 0 || s.rs[kRsStencilEnable] != 0;
++        RenderTarget* rt = EnsureTarget(s, need_ds);
+         if (!rt) return;
+ 
+         Assembled as;
+@@ -476,13 +496,13 @@ public:
+         bool points = as.topology == Topology::Points;
+ 
+         // Depth
+-        if (s.rs[kRsZEnable]) {
++        if (s.rs[kRsZEnable] && rt->attached_depth) {
+             glEnable(GL_DEPTH_TEST);
+             glDepthFunc(CmpFunc(Simple(s, kMZFunc)));
+         } else {
+             glDisable(GL_DEPTH_TEST);
+         }
+-        glDepthMask(Simple(s, kMZWriteEnable) ? GL_TRUE : GL_FALSE);
++        glDepthMask((Simple(s, kMZWriteEnable) && rt->attached_depth) ? GL_TRUE : GL_FALSE);
+ 
+         // Colour write mask
+         uint32_t cw = Simple(s, kMColorWriteEnable);
+@@ -499,7 +519,7 @@ public:
+         }
+ 
+         // Stencil
+-        if (s.rs[kRsStencilEnable]) {
++        if (s.rs[kRsStencilEnable] && rt->attached_depth) {
+             glEnable(GL_STENCIL_TEST);
+             glStencilMask(GLuint(Simple(s, kMStencilWriteMask) & 0xFF));
+             glStencilFunc(CmpFunc(Simple(s, kMStencilFunc)), GLint(Simple(s, kMStencilRef) & 0xFF),
+@@ -595,6 +615,13 @@ public:
+         } else {
+             glDrawArrays(mode, 0, GLsizei(as.draw_count));
+         }
++        if (d.program && diag_3d_draws_ < 8) {
++            GLenum err = glGetError();
++            LOGI("gl: 3d draw #%u rt=%08X zs=%08X %ux%u zen=%u zf=%X zw=%u cull=%X blend=%u(%X/%X) cw=%X v=%u i=%u err=%X",
++                 diag_3d_draws_++, s.rt.data, s.zs.data, rt->w, rt->h, s.rs[kRsZEnable], Simple(s, kMZFunc),
++                 Simple(s, kMZWriteEnable), cull, Simple(s, kMBlendEnable), Simple(s, kMSrcBlend),
++                 Simple(s, kMDestBlend), cw, as.vertex_count, uint32_t(idx.size()), err);
++        }
+     }
+ 
+     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects_va,
+@@ -603,7 +630,7 @@ public:
+         if (sit != targets_.end() && sit->second.fbo && dst.data) {
+             State fake{};
+             fake.rt = dst;
+-            RenderTarget* drt = EnsureTarget(fake);
++            RenderTarget* drt = EnsureTarget(fake, false);
+             if (drt && drt->fbo) {
+                 const RenderTarget& srt = sit->second;
+                 glDisable(GL_SCISSOR_TEST);
+@@ -683,6 +710,7 @@ public:
+         }
+ 
+         SDL_GL_SwapWindow(win);
++        g_visible_presents.fetch_add(1, std::memory_order_relaxed);
+         app::Pace();
+     }
+ 
+@@ -932,9 +960,35 @@ private:
+         return true;
+     }
+ 
+-    RenderTarget* EnsureTarget(const State& s) {
++    DepthTarget* EnsureDepth(const Surface& zs, uint32_t fallback_w, uint32_t fallback_h) {
++        if (!zs.data) return nullptr;
++        uint32_t w = fallback_w, h = fallback_h;
++        if (zs.header) SurfaceSize(zs, w, h);
++        if (!w || !h) {
++            w = fallback_w ? fallback_w : width_;
++            h = fallback_h ? fallback_h : height_;
++        }
++        auto& ds = depths_[zs.data];
++        if (ds.rbo && ds.w == w && ds.h == h) return &ds;
++        if (ds.rbo) {
++            GLuint old = ds.rbo;
++            for (auto& [k, t] : targets_) {
++                if (t.attached_depth == old) t.attached_depth = 0;
++            }
++            GLFN(DeleteRenderbuffers)(1, &ds.rbo);
++        }
++        ds.w = w;
++        ds.h = h;
++        GLFN(GenRenderbuffers)(1, &ds.rbo);
++        GLFN(BindRenderbuffer)(GL_RENDERBUFFER, ds.rbo);
++        GLFN(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, GLsizei(w), GLsizei(h));
++        return &ds;
++    }
++
++    RenderTarget* EnsureTarget(const State& s, bool attach_depth) {
+         // the colour target, or the depth one for a depth only pass
+         uint32_t key = s.rt.data ? s.rt.data : s.zs.data;
++        if (!key) return nullptr;
+         uint32_t w = width_, h = height_;
+         if (s.rt.header) SurfaceSize(s.rt, w, h);
+         else if (s.zs.header) SurfaceSize(s.zs, w, h);
+@@ -943,34 +997,42 @@ private:
+             h = height_;
+         }
+         auto& rt = targets_[key];
+-        if (rt.fbo && rt.w == w && rt.h == h) return &rt;
+-        if (rt.fbo) {
+-            GLFN(DeleteFramebuffers)(1, &rt.fbo);
+-            glDeleteTextures(1, &rt.color);
+-            GLFN(DeleteRenderbuffers)(1, &rt.depth);
+-            if (rt.fb_fbo) { GLFN(DeleteFramebuffers)(1, &rt.fb_fbo); rt.fb_fbo = 0; }
+-            if (rt.fb_tex) { glDeleteTextures(1, &rt.fb_tex); rt.fb_tex = 0; }
++        if (!rt.fbo || rt.w != w || rt.h != h) {
++            if (rt.fbo) {
++                GLFN(DeleteFramebuffers)(1, &rt.fbo);
++                glDeleteTextures(1, &rt.color);
++                if (rt.fb_fbo) { GLFN(DeleteFramebuffers)(1, &rt.fb_fbo); rt.fb_fbo = 0; }
++                if (rt.fb_tex) { glDeleteTextures(1, &rt.fb_tex); rt.fb_tex = 0; }
++            }
++            rt.w = w;
++            rt.h = h;
++            rt.attached_depth = 0;
++            glGenTextures(1, &rt.color);
++            glBindTexture(GL_TEXTURE_2D, rt.color);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++            GLFN(GenFramebuffers)(1, &rt.fbo);
++            GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt.fbo);
++            GLFN(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
+         }
+-        rt.w = w;
+-        rt.h = h;
+-        glGenTextures(1, &rt.color);
+-        glBindTexture(GL_TEXTURE_2D, rt.color);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-
+-        GLFN(GenRenderbuffers)(1, &rt.depth);
+-        GLFN(BindRenderbuffer)(GL_RENDERBUFFER, rt.depth);
+-        GLFN(RenderbufferStorage)(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, GLsizei(w), GLsizei(h));
+ 
+-        GLFN(GenFramebuffers)(1, &rt.fbo);
+-        GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt.fbo);
+-        GLFN(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
+-        GLFN(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth);
+-        GLenum status = GLFN(CheckFramebufferStatus)(GL_FRAMEBUFFER);
+-        if (status != GL_FRAMEBUFFER_COMPLETE) LOGE("gl: target %08X incomplete: %04X", key, status);
++        GLuint want_depth = 0;
++        if (attach_depth && s.zs.data) {
++            if (DepthTarget* ds = EnsureDepth(s.zs, rt.w, rt.h)) {
++                if (ds->w == rt.w && ds->h == rt.h) want_depth = ds->rbo;
++            }
++        }
++        if (rt.attached_depth != want_depth) {
++            GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt.fbo);
++            GLFN(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, want_depth);
++            rt.attached_depth = want_depth;
++            GLenum status = GLFN(CheckFramebufferStatus)(GL_FRAMEBUFFER);
++            if (status != GL_FRAMEBUFFER_COMPLETE) LOGE("gl: target %08X incomplete: %04X", key, status);
++        }
+         return &rt;
+     }
+ 
+@@ -1160,7 +1222,9 @@ private:
+     std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
+     std::unordered_map<uint64_t, GlProgram> progs_;
+     std::unordered_map<uint32_t, RenderTarget> targets_;
++    std::unordered_map<uint32_t, DepthTarget> depths_;
+     std::unordered_map<uint32_t, CachedTex> textures_;
++    uint32_t diag_3d_draws_ = 0;
+ };
+ 
+ }  // namespace
