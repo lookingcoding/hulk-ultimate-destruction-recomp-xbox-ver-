@@ -1,0 +1,70 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index 4959442..6b3aa61 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -216,6 +216,8 @@ struct RenderTarget {
+     GLuint fbo = 0;
+     GLuint color = 0;
+     GLuint depth = 0;
++    GLuint fb_fbo = 0;
++    GLuint fb_tex = 0;
+     uint32_t w = 0;
+     uint32_t h = 0;
+ };
+@@ -325,6 +327,8 @@ public:
+             if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             if (rt.color) glDeleteTextures(1, &rt.color);
+             if (rt.depth) GLFN(DeleteRenderbuffers)(1, &rt.depth);
++            if (rt.fb_fbo) GLFN(DeleteFramebuffers)(1, &rt.fb_fbo);
++            if (rt.fb_tex) glDeleteTextures(1, &rt.fb_tex);
+         }
+         for (auto& [k, tex] : textures_) {
+             if (tex.id) glDeleteTextures(1, &tex.id);
+@@ -944,6 +948,8 @@ private:
+             GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             glDeleteTextures(1, &rt.color);
+             GLFN(DeleteRenderbuffers)(1, &rt.depth);
++            if (rt.fb_fbo) { GLFN(DeleteFramebuffers)(1, &rt.fb_fbo); rt.fb_fbo = 0; }
++            if (rt.fb_tex) { glDeleteTextures(1, &rt.fb_tex); rt.fb_tex = 0; }
+         }
+         rt.w = w;
+         rt.h = h;
+@@ -981,8 +987,36 @@ private:
+             b.info.rect = d.linear ? 1 : 0;
+             b.width = tit->second.w;
+             b.height = tit->second.h;
+-            // sampling what is being drawn is undefined in GL: leave the unit unbound for this draw
+-            if (&tit->second != current) b.id = tit->second.color;
++            if (&tit->second == current) {
++                RenderTarget& crt = tit->second;
++                if (!crt.fb_fbo) {
++                    glGenTextures(1, &crt.fb_tex);
++                    glBindTexture(GL_TEXTURE_2D, crt.fb_tex);
++                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(crt.w), GLsizei(crt.h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                    GLFN(GenFramebuffers)(1, &crt.fb_fbo);
++                    GLFN(BindFramebuffer)(GL_FRAMEBUFFER, crt.fb_fbo);
++                    GLFN(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, crt.fb_tex, 0);
++                }
++                GLboolean sc = glIsEnabled(GL_SCISSOR_TEST);
++                glDisable(GL_SCISSOR_TEST);
++                GLboolean cm[4];
++                glGetBooleanv(GL_COLOR_WRITEMASK, cm);
++                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++                GLFN(BindFramebuffer)(GL_READ_FRAMEBUFFER, crt.fbo);
++                GLFN(BindFramebuffer)(GL_DRAW_FRAMEBUFFER, crt.fb_fbo);
++                GLFN(BlitFramebuffer)(0, 0, GLint(crt.w), GLint(crt.h), 0, 0, GLint(crt.w), GLint(crt.h),
++                                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
++                GLFN(BindFramebuffer)(GL_FRAMEBUFFER, crt.fbo);
++                glColorMask(cm[0], cm[1], cm[2], cm[3]);
++                if (sc) glEnable(GL_SCISSOR_TEST);
++                b.id = crt.fb_tex;
++            } else {
++                b.id = tit->second.color;
++            }
+             return b;
+         }
+         const FormatInfo& fi = Format(d.format);
