@@ -19,6 +19,7 @@ testable, and keeps the remaining work where it can be reviewed instead of hidde
 | `app/src/main/cpp/CMakeLists.txt` | its own CMake project; `find_package(SDL3 CONFIG)`; builds `libmain.so` |
 | `app/src/main/cpp/android_main.cpp` | `SDL_main`: the Android counterpart of the SDK's `runtime/app/main.cpp` host |
 | `tools/build-native.sh` | builds `libmain.so` with the NDK alone (what `.github/workflows/android.yml` runs) |
+| `tools/build-game-so.ps1`, `tools/build-game-so.sh` | build the recompiled image as `jniLibs/arm64-v8a/libHulkRecompiled[USA].so`, the library the APK ships (see [Build the game library](#build-the-game-library-arm64-image)) |
 
 This project never compiles or links `sdk/`: the Windows build and the Linux CI are untouched by it. What the port does
 add to the SDK are two patches under `patches/`, applied to `sdk/` by `tools/Build.ps1` in name order, the way the Linux
@@ -45,6 +46,57 @@ the APK:
 
 `jniLibs/` is git-ignored: the library is the per-disc recompiled image, not source. Without it the APK still builds
 and starts, and `runtime/app/game_code.cpp` logs one error naming the library it looked for and where it belongs.
+
+## Build the game library (arm64 image)
+
+`tools/build-game-so.ps1` (Windows PowerShell) and `tools/build-game-so.sh` (Linux/macOS) produce that library from the
+player's own files. They only need the NDK (r26+), the desktop build's `xbe_recomp`, and `assets/` for the release being
+built:
+
+```powershell
+./android/tools/build-game-so.ps1                       # EU: libHulkRecompiled.so
+./android/tools/build-game-so.ps1 -Region usa -Jobs 12  # NA: libHulkRecompiledUSA.so
+```
+
+```sh
+./android/tools/build-game-so.sh                        # the same, -r usa -j 12 for the other release
+```
+
+In order:
+
+1. **Generate.** `xbe_recomp config/game.toml --xdk sdk/xdk` — the command the desktop build runs, so the C++ is the
+   same (`generated/game`; `config/game_usa.toml` and `generated/game_usa` for the other release). `-GeneratedDir`
+   reuses an image that is already there instead, which needs neither `assets/` nor `xbe_recomp`.
+2. **Compile.** Every `x86_recomp.<n>.cpp` (`partitions = 128` in the config) plus `x86_func_mapping.cpp`, which holds
+   the image's tables, for `aarch64-linux-android29` with the NDK's clang: `-O2 -std=c++20 -fsigned-char
+   -fno-strict-aliasing -fPIC -fvisibility=default -nostdinc -nostdinc++`, with `sdk/runtime/cpu/freestanding` in place
+   of a C library — the flags the desktop builds its game DLL with. The biggest files go first, `-Jobs` at a time.
+   Default visibility is deliberate: the host's weak stubs (`code_stubs.cpp`) look the image's functions up by name
+   through `X86CodeImports`, so `sub_<va>` has to be in the dynamic symbol table too.
+3. **Link.** One `-shared` link into `jniLibs/arm64-v8a/`, with `-Wl,-z,max-page-size=16384` (Android 15 and later map
+   whole 16 KB segments) and `-Wl,--allow-shlib-undefined`: the runtime's own symbols (`x86_icall`, the host's
+   overrides) are found when the library loads beside `libmain.so`, the way the Windows DLL imports them from its
+   executable.
+4. **Check.** `llvm-readelf` has to find an ELF64 AArch64 shared object exporting the five tables in the first table
+   above, or the script fails instead of leaving a library a device would refuse. `build-native.sh` repeats the same
+   check on whatever is in `jniLibs/`.
+
+One detail about those tables: the generated file declares them as namespace-scope `const`s, which C++ gives internal
+linkage, so clang would neither export nor even emit them (nothing in that file uses them). Both scripts write a small
+header that declares them `extern` and pass it with `-include` to that one file, which gives the definitions in it
+external linkage.
+
+Options both take: `-Ndk`/`--ndk`, `-Jobs`/`-j`, `-XbeRecomp`/`--xbe-recomp`, `-GeneratedDir`/`--generated-dir`,
+`-OutDir`/`--out-dir`, `-WorkDir`/`--work-dir`, `-Force`/`-f` (`--help` lists them). Objects and logs stay out of the
+repository, by default in `D:\Projects\Build Cache\Hulk Recompiled\android-arm64\<game>` on this workstation and in
+`android/build/game-so/<game>` where there is no `D:` build cache; a rebuild only recompiles what changed.
+
+A verified EU run on 8 cores (2026-12-07, NDK r27c, `generated/game` from the desktop build) compiled all 129 files in
+2.7 min into a 32.4 MB `libHulkRecompiled.so` (`SHA-256 3ec926b544450d134e15aef3f11bce092d5d75a589e03fd91aeaa181a33d5a76`):
+ELF64 AArch64, `NEEDED libc.so libdl.so libm.so`, all five tables in `--dyn-syms`, and every `LOAD` segment aligned to
+`0x4000`. A second run reuses the objects and only links. One file can run the compiler out of memory when all eight
+slots hold a megabyte of generated code at once (`LLVM ERROR: out of memory`); that file is retried on its own, and
+lowering `-Jobs` is the way to make it rarer on a smaller machine.
 
 ## Where the game's files go
 
@@ -100,6 +152,10 @@ adb logcat -s SDL:V HulkRecompiled:V
 The Gradle wrapper properties pin Gradle 8.12, but `gradle-wrapper.jar` is not committed (a binary blob that the wrapper
 would then have to be kept in step with). Run `gradle wrapper` once in `android/` if you want `./gradlew`.
 
+The recompiled image is an earlier, separate step — [Build the game library](#build-the-game-library-arm64-image) —
+because it needs the disc and the desktop toolchain, not the SDK. An APK built without it still installs and starts; it
+logs the library it looked for and where it belongs.
+
 On a device the log should show the SDL version and platform, the base/pref/internal/external storage paths, the GL ES
 context, and one line that names the scaffold frame. Nothing else is drawn yet.
 
@@ -150,9 +206,10 @@ backend (2026-12-07) is the source of the specifics below.
    default and `runtime/gpu/render_thread.cpp` never calls `SDL_GL_MakeCurrent`, so draws run on a worker thread with no
    current context. That is survivable on the desktop and fatal on Android.
 4. **A library to load.** The loader is in (`zzzzzzzzzzzf-android-game-code-loader.patch`): the name, the exported
-   tables and the error when the library is missing are settled. What is still missing is something that *produces* the
-   arm64 library (`-target aarch64-linux-android29 -fPIC -shared -Wl,-z,max-page-size=16384`) and drops it into
-   `jniLibs/`, which needs the desktop build's generated sources and a disc.
+   tables and the error when the library is missing are settled. `tools/build-game-so.ps1` and `.sh` now produce the
+   library itself (see [Build the game library](#build-the-game-library-arm64-image)), and the descriptor-side half is
+   the last gap: no Android `dispatch::Load` exists yet in `runtime/cpu/dispatch.cpp` (only the Windows one), so a
+   library that is packaged is opened and checked but not yet bound.
 5. **Audio.** `runtime/audio/sdl_audio.cpp` already asks SDL for the device instead of XAudio2; Android needs the
    device's preferred rate/channels and a much shorter buffer, and AAudio's default backend left alone.
 6. **The game files themselves.** The paths are settled (`zzzzzzzzzzzg-android-storage-paths.patch`): the desktop's
