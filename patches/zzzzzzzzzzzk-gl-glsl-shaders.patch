@@ -1,0 +1,2129 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index 0eca4f2..7a3fce5 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
+@@ -33,6 +34,8 @@
+ #include "gpu/backend.h"
+ #include "gpu/dxt_decode.h"
+ #include "gpu/dxgi_compat.h"
++#include "gpu/glsl_shaders.h"
++#include "gpu/shaders.h"
+ #include "gpu/state.h"
+ #include "gpu/texture.h"
+ #include "gpu/vertex.h"
+@@ -64,6 +67,36 @@ namespace {
+ #ifndef GL_MIRRORED_REPEAT
+ #define GL_MIRRORED_REPEAT 0x8370
+ #endif
++#ifndef GL_TEXTURE_3D
++#define GL_TEXTURE_3D 0x806F
++#endif
++#ifndef GL_TEXTURE_WRAP_R
++#define GL_TEXTURE_WRAP_R 0x8072
++#endif
++#ifndef GL_TEXTURE_CUBE_MAP_POSITIVE_X
++#define GL_TEXTURE_CUBE_MAP_POSITIVE_X 0x8515
++#endif
++#ifndef GL_R32F
++#define GL_R32F 0x822E
++#endif
++#ifndef GL_UNIFORM_BUFFER
++#define GL_UNIFORM_BUFFER 0x8A11
++#endif
++#ifndef GL_INVALID_INDEX
++#define GL_INVALID_INDEX 0xFFFFFFFFu
++#endif
++#ifndef GL_INCR
++#define GL_INCR 0x1E02
++#endif
++#ifndef GL_DECR
++#define GL_DECR 0x1E03
++#endif
++#ifndef GL_INCR_WRAP
++#define GL_INCR_WRAP 0x8507
++#endif
++#ifndef GL_DECR_WRAP
++#define GL_DECR_WRAP 0x8508
++#endif
+ 
+ #if !defined(XBE_GLES)
+ // GL 3.3 Core entry points loaded via SDL_GL_GetProcAddress
+@@ -92,9 +125,6 @@ struct GlProcs {
+     PFNGLUSEPROGRAMPROC UseProgram = nullptr;
+     PFNGLGETUNIFORMLOCATIONPROC GetUniformLocation = nullptr;
+     PFNGLUNIFORM1IPROC Uniform1i = nullptr;
+-    PFNGLUNIFORM1FPROC Uniform1f = nullptr;
+-    PFNGLUNIFORM4FVPROC Uniform4fv = nullptr;
+-    PFNGLUNIFORMMATRIX4FVPROC UniformMatrix4fv = nullptr;
+     PFNGLGENFRAMEBUFFERSPROC GenFramebuffers = nullptr;
+     PFNGLDELETEFRAMEBUFFERSPROC DeleteFramebuffers = nullptr;
+     PFNGLBINDFRAMEBUFFERPROC BindFramebuffer = nullptr;
+@@ -107,6 +137,11 @@ struct GlProcs {
+     PFNGLBLITFRAMEBUFFERPROC BlitFramebuffer = nullptr;
+     PFNGLACTIVETEXTUREPROC ActiveTexture = nullptr;
+     PFNGLCOMPRESSEDTEXIMAGE2DPROC CompressedTexImage2D = nullptr;
++    PFNGLTEXIMAGE3DPROC TexImage3D = nullptr;
++    PFNGLBINDBUFFERBASEPROC BindBufferBase = nullptr;
++    PFNGLGETUNIFORMBLOCKINDEXPROC GetUniformBlockIndex = nullptr;
++    PFNGLUNIFORMBLOCKBINDINGPROC UniformBlockBinding = nullptr;
++    PFNGLCHECKFRAMEBUFFERSTATUSPROC CheckFramebufferStatus = nullptr;
+ 
+     bool Load() {
+         auto get = [](const char* name) { return SDL_GL_GetProcAddress(name); };
+@@ -140,9 +175,6 @@ struct GlProcs {
+         LOAD_GL(UseProgram);
+         LOAD_GL(GetUniformLocation);
+         LOAD_GL(Uniform1i);
+-        LOAD_GL(Uniform1f);
+-        LOAD_GL(Uniform4fv);
+-        LOAD_GL(UniformMatrix4fv);
+         LOAD_GL(GenFramebuffers);
+         LOAD_GL(DeleteFramebuffers);
+         LOAD_GL(BindFramebuffer);
+@@ -155,66 +187,28 @@ struct GlProcs {
+         LOAD_GL(BlitFramebuffer);
+         LOAD_GL(ActiveTexture);
+         LOAD_GL(CompressedTexImage2D);
++        LOAD_GL(TexImage3D);
++        LOAD_GL(BindBufferBase);
++        LOAD_GL(GetUniformBlockIndex);
++        LOAD_GL(UniformBlockBinding);
++        LOAD_GL(CheckFramebufferStatus);
+ #undef LOAD_GL
+         return true;
+     }
+ };
+ #endif  // !XBE_GLES
+ 
+-// GLSL prologue: ES 3.00 has no default float precision in the fragment stage
++// GLSL prologue: ES 3.00 has no default float precision in the fragment stage, and its sampler types need one
+ #if defined(XBE_GLES)
+-constexpr const char* kGlslHead = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
++constexpr const char* kGlslHead =
++    "#version 300 es\nprecision highp float;\nprecision highp int;\n"
++    "precision highp sampler2D;\nprecision highp samplerCube;\nprecision highp sampler3D;\n";
+ #else
+ constexpr const char* kGlslHead = "#version 330 core\n";
+ #endif
+ 
+-constexpr const char* kVertSrc = R"GLSL(
+-layout(location = 0) in vec4 aPos;
+-layout(location = 1) in vec4 aColor;
+-layout(location = 2) in vec4 aTex0;
+-
+-uniform mat4 uMvp;
+-uniform vec4 uViewport; // x, y, w, h
+-uniform int uPretransformed;
+-
+-out vec4 vColor;
+-out vec2 vTex0;
+-
+-void main() {
+-    vColor = aColor;
+-    vTex0 = aTex0.xy;
+-    if (uPretransformed != 0) {
+-        float nx = (aPos.x - uViewport.x) / max(uViewport.z, 1.0) * 2.0 - 1.0;
+-        float ny = 1.0 - (aPos.y - uViewport.y) / max(uViewport.w, 1.0) * 2.0;
+-        gl_Position = vec4(nx, ny, clamp(aPos.z, 0.0, 1.0) * 2.0 - 1.0, 1.0);
+-    } else {
+-        gl_Position = uMvp * vec4(aPos.xyz, 1.0);
+-    }
+-}
+-)GLSL";
+-
+-constexpr const char* kFragSrc = R"GLSL(
+-in vec4 vColor;
+-in vec2 vTex0;
+-
+-uniform sampler2D uTex0;
+-uniform int uHasTex0;
+-uniform int uAlphaTest;
+-uniform float uAlphaRef;
+-
+-out vec4 oColor;
+-
+-void main() {
+-    vec4 col = vColor;
+-    if (uHasTex0 != 0) {
+-        col *= texture(uTex0, vTex0);
+-    }
+-    if (uAlphaTest != 0 && col.a < uAlphaRef) {
+-        discard;
+-    }
+-    oColor = col;
+-}
+-)GLSL";
++constexpr uint32_t kUniformBlockDraw = 0;      // DrawConstants
++constexpr uint32_t kUniformBlockVertex = 1;    // the title's vertex constants, c-96 and up
+ 
+ struct RenderTarget {
+     GLuint fbo = 0;
+@@ -229,26 +223,21 @@ struct CachedTex {
+     uint32_t width = 0;
+     uint32_t height = 0;
+     uint32_t format = 0;
+-    uint64_t epoch = 0;
++    uint32_t kind = 0;  // 0 2D, 1 cube, 2 3D
++    uint64_t sig = 0;
+ };
+ 
+-uint32_t PopCount(uint32_t v) {
+-    uint32_t c = 0;
+-    while (v) {
+-        c += (v & 1u);
+-        v >>= 1;
+-    }
+-    return c;
+-}
++struct GlProgram {
++    GLuint id = 0;
++};
+ 
+-void MatMul4(const float* a, const float* b, float* out) {
+-    for (int r = 0; r < 4; ++r) {
+-        for (int c = 0; c < 4; ++c) {
+-            out[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] + a[r * 4 + 1] * b[1 * 4 + c] +
+-                             a[r * 4 + 2] * b[2 * 4 + c] + a[r * 4 + 3] * b[3 * 4 + c];
+-        }
+-    }
+-}
++// one stage's texture as the shader sees it
++struct StageBinding {
++    GLuint id = 0;
++    TexInfo info;
++    uint32_t width = 0;
++    uint32_t height = 0;
++};
+ 
+ GLenum BlendFactor(uint32_t v) {
+     if (v >= 0x300) return GLenum(v);  // NV2A uses GL blend constants directly
+@@ -267,6 +256,16 @@ GLenum BlendFactor(uint32_t v) {
+     }
+ }
+ 
++GLenum BlendOp(uint32_t v) {
++    switch (v) {
++        case 2: return GL_FUNC_SUBTRACT;          // D3DBLENDOP_SUBTRACT
++        case 3: return GL_FUNC_REVERSE_SUBTRACT;  // D3DBLENDOP_REVSUBTRACT
++        case 4: return GL_MIN;                    // D3DBLENDOP_MIN
++        case 5: return GL_MAX;                    // D3DBLENDOP_MAX
++        default: return GL_FUNC_ADD;
++    }
++}
++
+ GLenum CmpFunc(uint32_t v) {
+     if (v >= 0x200) return GLenum(v);  // NV2A uses GL compare constants directly
+     switch (v) {
+@@ -282,6 +281,19 @@ GLenum CmpFunc(uint32_t v) {
+     }
+ }
+ 
++GLenum StencilOp(uint32_t v) {
++    switch (v) {
++        case 2: return GL_ZERO;
++        case 3: return GL_REPLACE;
++        case 4: return GL_INCR;       // D3DSTENCILOP_INCRSAT
++        case 5: return GL_DECR;       // D3DSTENCILOP_DECRSAT
++        case 6: return GL_INVERT;
++        case 7: return GL_INCR_WRAP;
++        case 8: return GL_DECR_WRAP;
++        default: return GL_KEEP;
++    }
++}
++
+ GLenum WrapMode(uint32_t d3d) {
+     switch (d3d) {
+         case 1: return GL_REPEAT;
+@@ -291,9 +303,25 @@ GLenum WrapMode(uint32_t d3d) {
+     }
+ }
+ 
++uint8_t ShadowKind(uint32_t format) { return format == 0x2C || format == 0x30 ? 2 : 1; }  // D16, LIN_D16
++
++float Bits(uint32_t v) {
++    float f;
++    std::memcpy(&f, &v, 4);
++    return f;
++}
++
++constexpr uint32_t kCullCw = 0x900;
++constexpr uint32_t kCullCcw = 0x901;
++
++uint32_t Simple(const State& s, uint32_t method) { return s.simple[method >> 2]; }
++
+ class GlBackend final : public Backend {
+ public:
+     ~GlBackend() override {
++        for (auto& [k, p] : progs_) {
++            if (p.id) GLFN(DeleteProgram)(p.id);
++        }
+         for (auto& [k, rt] : targets_) {
+             if (rt.fbo) GLFN(DeleteFramebuffers)(1, &rt.fbo);
+             if (rt.color) glDeleteTextures(1, &rt.color);
+@@ -302,7 +330,8 @@ public:
+         for (auto& [k, tex] : textures_) {
+             if (tex.id) glDeleteTextures(1, &tex.id);
+         }
+-        if (prog_) GLFN(DeleteProgram)(prog_);
++        if (ubo_dc_) GLFN(DeleteBuffers)(1, &ubo_dc_);
++        if (ubo_vc_) GLFN(DeleteBuffers)(1, &ubo_vc_);
+         if (vao_) GLFN(DeleteVertexArrays)(1, &vao_);
+         if (vbo_) GLFN(DeleteBuffers)(1, &vbo_);
+         if (ibo_) GLFN(DeleteBuffers)(1, &ibo_);
+@@ -341,44 +370,31 @@ public:
+         LOGR("gl: ES context: %s", version ? version : "unknown");
+ #else
+         if (!GLFN(Load)()) return false;
++        const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++        LOGR("gl: context: %s", version ? version : "unknown");
+ #endif
+         s3tc_ = ProbeS3tc();
+ 
+-        GLuint vs = Compile(GL_VERTEX_SHADER, kVertSrc);
+-        GLuint fs = Compile(GL_FRAGMENT_SHADER, kFragSrc);
+-        if (!vs || !fs) return false;
+-        prog_ = GLFN(CreateProgram)();
+-        GLFN(AttachShader)(prog_, vs);
+-        GLFN(AttachShader)(prog_, fs);
+-        GLFN(LinkProgram)(prog_);
+-        GLFN(DeleteShader)(vs);
+-        GLFN(DeleteShader)(fs);
+-        GLint linked = 0;
+-        GLFN(GetProgramiv)(prog_, GL_LINK_STATUS, &linked);
+-        if (!linked) {
+-            char log[512];
+-            GLFN(GetProgramInfoLog)(prog_, sizeof(log), nullptr, log);
+-            LOGE("gl: link failed: %s", log);
+-            return false;
+-        }
+-
+-        u_mvp_ = GLFN(GetUniformLocation)(prog_, "uMvp");
+-        u_viewport_ = GLFN(GetUniformLocation)(prog_, "uViewport");
+-        u_pretrans_ = GLFN(GetUniformLocation)(prog_, "uPretransformed");
+-        u_tex0_ = GLFN(GetUniformLocation)(prog_, "uTex0");
+-        u_has_tex0_ = GLFN(GetUniformLocation)(prog_, "uHasTex0");
+-        u_alpha_test_ = GLFN(GetUniformLocation)(prog_, "uAlphaTest");
+-        u_alpha_ref_ = GLFN(GetUniformLocation)(prog_, "uAlphaRef");
+-
+         GLFN(GenVertexArrays)(1, &vao_);
+         GLFN(GenBuffers)(1, &vbo_);
+         GLFN(GenBuffers)(1, &ibo_);
++
++        // the two constant blocks every program reads: DrawConstants, and the title's vertex constants
++        GLFN(GenBuffers)(1, &ubo_dc_);
++        GLFN(BindBuffer)(GL_UNIFORM_BUFFER, ubo_dc_);
++        GLFN(BufferData)(GL_UNIFORM_BUFFER, GLsizeiptr(sizeof(DrawConstants)), nullptr, GL_STREAM_DRAW);
++        GLFN(BindBufferBase)(GL_UNIFORM_BUFFER, kUniformBlockDraw, ubo_dc_);
++        GLFN(GenBuffers)(1, &ubo_vc_);
++        GLFN(BindBuffer)(GL_UNIFORM_BUFFER, ubo_vc_);
++        GLFN(BufferData)(GL_UNIFORM_BUFFER, GLsizeiptr(kVertexConstants * 16), nullptr, GL_STREAM_DRAW);
++        GLFN(BindBufferBase)(GL_UNIFORM_BUFFER, kUniformBlockVertex, ubo_vc_);
++        GLFN(BindBuffer)(GL_UNIFORM_BUFFER, 0);
+         return true;
+     }
+ 
+     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
+                uint32_t stencil) override {
+-        RenderTarget* rt = EnsureTarget(s.rt);
++        RenderTarget* rt = EnsureTarget(s);
+         if (!rt) return;
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+         glDisable(GL_SCISSOR_TEST);
+@@ -404,10 +420,13 @@ public:
+         }
+         if (flags & 4) {  // D3DCLEAR_STENCIL
+             glClearStencil(GLint(stencil));
++            glStencilMask(0xFF);
+             mask |= GL_STENCIL_BUFFER_BIT;
+         }
+         if (!mask) return;
+ 
++        if (flags & 2) glEnable(GL_DEPTH_TEST);
++        if (flags & 4) glEnable(GL_STENCIL_TEST);
+         if (count && rects) {
+             glEnable(GL_SCISSOR_TEST);
+             const auto* r = reinterpret_cast<const int32_t*>(rects);
+@@ -426,73 +445,18 @@ public:
+     }
+ 
+     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
+-        RenderTarget* rt = EnsureTarget(s.rt);
++        RenderTarget* rt = EnsureTarget(s);
+         if (!rt) return;
+ 
+         Assembled as;
+         if (!Assemble(s, prim, start, count, indices, as) || as.vertex_count == 0) return;
+ 
+-        // Pack into interleaved [pos(4), color(4), tex0(4)] floats (12 floats per vertex)
+-        std::vector<float> packed(size_t(as.vertex_count) * 12, 0.0f);
+-        for (uint32_t i = 0; i < as.vertex_count; ++i) {
+-            packed[i * 12 + 3] = 1.0f;   // pos.w
+-            packed[i * 12 + 4] = 1.0f;   // col.r
+-            packed[i * 12 + 5] = 1.0f;   // col.g
+-            packed[i * 12 + 6] = 1.0f;   // col.b
+-            packed[i * 12 + 7] = 1.0f;   // col.a
+-        }
++        uint32_t nregs = uint32_t(std::popcount(as.regs));
++        if (!nregs) return;
+ 
+-        if (!as.vertices.empty()) {
+-            uint32_t stride = PopCount(as.regs) * 4;
+-            auto reg_offset = [&](uint32_t reg) -> int {
+-                if ((as.regs & (1u << reg)) == 0) return -1;
+-                uint32_t mask = as.regs & ((1u << reg) - 1u);
+-                return int(PopCount(mask) * 4);
+-            };
+-            int o_pos = reg_offset(0);
+-            int o_col = reg_offset(3);
+-            int o_tex = reg_offset(9);
+-            for (uint32_t i = 0; i < as.vertex_count; ++i) {
+-                const float* src = &as.vertices[size_t(i) * stride];
+-                if (o_pos >= 0) std::memcpy(&packed[i * 12 + 0], src + o_pos, 16);
+-                if (o_col >= 0) std::memcpy(&packed[i * 12 + 4], src + o_col, 16);
+-                if (o_tex >= 0) std::memcpy(&packed[i * 12 + 8], src + o_tex, 16);
+-            }
+-        } else {
+-            // Raw stream path: read pos(reg0), diffuse(reg3), tex0(reg9)
+-            auto read_attr = [&](uint32_t reg, uint32_t v, float* out) {
+-                if ((as.regs & (1u << reg)) == 0) return;
+-                const auto& el = as.elements[reg];
+-                const auto& buf = as.buffers[el.buffer];
+-                if (!buf.src || size_t(v) * buf.stride + el.offset + 4 > buf.bytes) return;
+-                const uint8_t* p = buf.src + size_t(v) * buf.stride + el.offset;
+-                if (el.format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+-                    std::memcpy(out, p, 16);
+-                } else if (el.format == DXGI_FORMAT_R32G32B32_FLOAT) {
+-                    std::memcpy(out, p, 12);
+-                    out[3] = 1.0f;
+-                } else if (el.format == DXGI_FORMAT_R32G32_FLOAT) {
+-                    std::memcpy(out, p, 8);
+-                    out[2] = 0.0f;
+-                    out[3] = 1.0f;
+-                } else if (el.format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+-                    out[2] = p[0] / 255.0f;
+-                    out[1] = p[1] / 255.0f;
+-                    out[0] = p[2] / 255.0f;
+-                    out[3] = p[3] / 255.0f;
+-                } else if (el.format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+-                    out[0] = p[0] / 255.0f;
+-                    out[1] = p[1] / 255.0f;
+-                    out[2] = p[2] / 255.0f;
+-                    out[3] = p[3] / 255.0f;
+-                }
+-            };
+-            for (uint32_t i = 0; i < as.vertex_count; ++i) {
+-                read_attr(0, i, &packed[i * 12 + 0]);
+-                read_attr(3, i, &packed[i * 12 + 4]);
+-                read_attr(9, i, &packed[i * 12 + 8]);
+-            }
+-        }
++        std::vector<float> verts;
++        std::vector<uint32_t> idx;
++        if (!BuildVertices(as, nregs, verts, idx)) return;
+ 
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt->fbo);
+         glViewport(GLint(s.viewport.x), GLint(rt->h) - GLint(s.viewport.y + s.viewport.h),
+@@ -507,71 +471,126 @@ public:
+             glDisable(GL_SCISSOR_TEST);
+         }
+ 
++        bool points = as.topology == Topology::Points;
++
+         // Depth
+         if (s.rs[kRsZEnable]) {
+             glEnable(GL_DEPTH_TEST);
+-            glDepthFunc(CmpFunc(s.simple[kMZFunc / 4]));
++            glDepthFunc(CmpFunc(Simple(s, kMZFunc)));
+         } else {
+             glDisable(GL_DEPTH_TEST);
+         }
+-        glDepthMask(s.simple[kMZWriteEnable / 4] ? GL_TRUE : GL_FALSE);
++        glDepthMask(Simple(s, kMZWriteEnable) ? GL_TRUE : GL_FALSE);
++
++        // Colour write mask
++        uint32_t cw = Simple(s, kMColorWriteEnable);
++        glColorMask(((cw >> 16) & 1) ? GL_TRUE : GL_FALSE, ((cw >> 8) & 1) ? GL_TRUE : GL_FALSE,
++                    (cw & 1) ? GL_TRUE : GL_FALSE, ((cw >> 24) & 1) ? GL_TRUE : GL_FALSE);
+ 
+         // Blend
+-        if (s.simple[kMBlendEnable / 4]) {
++        if (Simple(s, kMBlendEnable)) {
+             glEnable(GL_BLEND);
+-            glBlendFunc(BlendFactor(s.simple[kMSrcBlend / 4]), BlendFactor(s.simple[kMDestBlend / 4]));
++            glBlendFunc(BlendFactor(Simple(s, kMSrcBlend)), BlendFactor(Simple(s, kMDestBlend)));
++            glBlendEquation(BlendOp(Simple(s, kMBlendOp)));
+         } else {
+             glDisable(GL_BLEND);
+         }
+ 
+-        // Cull
++        // Stencil
++        if (s.rs[kRsStencilEnable]) {
++            glEnable(GL_STENCIL_TEST);
++            glStencilMask(GLuint(Simple(s, kMStencilWriteMask) & 0xFF));
++            glStencilFunc(CmpFunc(Simple(s, kMStencilFunc)), GLint(Simple(s, kMStencilRef) & 0xFF),
++                          GLuint(Simple(s, kMStencilMask) & 0xFF));
++            glStencilOp(StencilOp(s.rs[kRsStencilFail]), StencilOp(Simple(s, kMStencilZFail)),
++                        StencilOp(Simple(s, kMStencilPass)));
++        } else {
++            glDisable(GL_STENCIL_TEST);
++        }
++
++        // Cull: the guest's modes name the winding culled in its own y down screen space, and a host window is the
++        // other way up, so the GL face that is culled follows the front face setting
+         uint32_t cull = s.rs[kRsCullMode];
+-        if (cull == 1) {  // D3DCULL_NONE
++        bool front_cw_gl = s.rs[kRsFrontFace] == kCullCcw;  // the guest's counter clockwise front is a host clockwise one
++        glFrontFace(front_cw_gl ? GL_CW : GL_CCW);
++        if (cull != kCullCw && cull != kCullCcw) {
+             glDisable(GL_CULL_FACE);
+         } else {
+             glEnable(GL_CULL_FACE);
+-            glCullFace(cull == 2 ? GL_FRONT : GL_BACK);
+-        }
+-
+-        GLFN(UseProgram)(prog_);
+-        // Fixed-function World * View * Projection (transforms[256] = World0, [2] = View, [3] = Projection)
+-        float wv[16], mvp[16];
+-        MatMul4(s.transforms[256].data(), s.transforms[2].data(), wv);
+-        MatMul4(wv, s.transforms[3].data(), mvp);
+-        // Flip Y for FBO vs screen coords
+-        GLFN(UniformMatrix4fv)(u_mvp_, 1, GL_FALSE, mvp);
+-        float vp[4] = {float(s.viewport.x), float(s.viewport.y), float(s.viewport.w), float(s.viewport.h)};
+-        GLFN(Uniform4fv)(u_viewport_, 1, vp);
+-        GLFN(Uniform1i)(u_pretrans_, as.pretransformed ? 1 : 0);
+-        GLFN(Uniform1i)(u_alpha_test_, s.simple[kMAlphaTestEnable / 4] ? 1 : 0);
+-        GLFN(Uniform1f)(u_alpha_ref_, (s.simple[kMAlphaRef / 4] & 0xFF) / 255.0f);
+-
+-        GLuint tex0 = s.textures[0] ? EnsureTexture(s.textures[0], s.palettes[0], s.tss[0]) : 0;
+-        GLFN(ActiveTexture)(GL_TEXTURE0);
+-        glBindTexture(GL_TEXTURE_2D, tex0);
+-        GLFN(Uniform1i)(u_tex0_, 0);
+-        GLFN(Uniform1i)(u_has_tex0_, tex0 ? 1 : 0);
++            GLenum culled = cull == kCullCcw ? GL_CW : GL_CCW;
++            glCullFace(culled == (front_cw_gl ? GL_CW : GL_CCW) ? GL_FRONT : GL_BACK);
++        }
++        if (points) glDisable(GL_CULL_FACE);
++
++        // Polygon offset, the console's own units
++        if (as.topology == Topology::Triangles && Simple(s, kMSolidOffsetEnable)) {
++            glEnable(GL_POLYGON_OFFSET_FILL);
++            glPolygonOffset(Bits(Simple(s, kMSlopeScale)), Bits(Simple(s, kMDepthOffset)));
++        } else {
++            glDisable(GL_POLYGON_OFFSET_FILL);
++        }
++
++        // The four texture stages, then the program the state builds
++        StageBinding stages[4];
++        TexInfo infos[4];
++        for (int i = 0; i < 4; i++) stages[i] = BindStageTexture(s, i, rt);
++        for (int i = 0; i < 4; i++) infos[i] = stages[i].info;
++
++        GlslDraw d;
++        d.regs = as.regs;
++        d.program = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
++        d.pretransformed = as.pretransformed;
++        d.points = points;
++        d.quad = count <= 6 && !s.rs[kRsZEnable] && !points;
++        if (!d.program) d.fixed = MakeFixedKey(s);
++
++        PixelKey pk = MakePixelKey(s, infos);
++        pk.quad = d.quad;
++        uint64_t pkey = Hash(&pk, sizeof(pk));
++        GlProgram* prog = EnsureProgram(s, as, d, pk, pkey);
++        if (!prog) return;
++
++        GlslStage glstages[4];
++        for (int i = 0; i < 4; i++) {
++            glstages[i].info = stages[i].info;
++            glstages[i].width = stages[i].width;
++            glstages[i].height = stages[i].height;
++        }
++        DrawConstants c;
++        FillGlslConstants(s, as, d, pk, glstages, rt->w, rt->h, c);
++        UploadConstants(c, s);
++
++        GLFN(UseProgram)(prog->id);
++        for (int i = 0; i < 4; i++) {
++            GLenum target = stages[i].info.kind == kTexCube ? GL_TEXTURE_CUBE_MAP
++                            : stages[i].info.kind == kTex3D ? GL_TEXTURE_3D
++                                                           : GL_TEXTURE_2D;
++            GLFN(ActiveTexture)(GL_TEXTURE0 + i);
++            glBindTexture(target, stages[i].id);
++        }
+ 
+         GLFN(BindVertexArray)(vao_);
+         GLFN(BindBuffer)(GL_ARRAY_BUFFER, vbo_);
+-        GLFN(BufferData)(GL_ARRAY_BUFFER, GLsizeiptr(packed.size() * sizeof(float)), packed.data(), GL_STREAM_DRAW);
+-        GLFN(EnableVertexAttribArray)(0);
+-        GLFN(VertexAttribPointer)(0, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(0));
+-        GLFN(EnableVertexAttribArray)(1);
+-        GLFN(VertexAttribPointer)(1, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(16));
+-        GLFN(EnableVertexAttribArray)(2);
+-        GLFN(VertexAttribPointer)(2, 4, GL_FLOAT, GL_FALSE, 12 * sizeof(float), reinterpret_cast<void*>(32));
++        GLFN(BufferData)(GL_ARRAY_BUFFER, GLsizeiptr(verts.size() * sizeof(float)), verts.data(), GL_STREAM_DRAW);
++        int loc = 0;
++        for (int r = 0; r < 16; r++) {
++            if (!((as.regs >> r) & 1)) continue;
++            GLFN(EnableVertexAttribArray)(GLuint(loc));
++            GLFN(VertexAttribPointer)(GLuint(loc), 4, GL_FLOAT, GL_FALSE, GLsizei(nregs * 16),
++                                      reinterpret_cast<void*>(size_t(loc) * 16));
++            loc++;
++        }
+ 
+         GLenum mode = GL_TRIANGLES;
+         if (as.topology == Topology::Points) mode = GL_POINTS;
+         else if (as.topology == Topology::Lines) mode = as.strip ? GL_LINE_STRIP : GL_LINES;
+         else if (as.strip) mode = GL_TRIANGLE_STRIP;
+ 
+-        if (as.index_count > 0 && as.index_src) {
++        if (!idx.empty()) {
+             GLFN(BindBuffer)(GL_ELEMENT_ARRAY_BUFFER, ibo_);
+-            GLsizeiptr bytes = GLsizeiptr(as.index_count) * (as.index16 ? 2 : 4);
+-            GLFN(BufferData)(GL_ELEMENT_ARRAY_BUFFER, bytes, as.index_src, GL_STREAM_DRAW);
+-            glDrawElements(mode, GLsizei(as.index_count), as.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, nullptr);
++            GLFN(BufferData)(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(idx.size() * sizeof(uint32_t)), idx.data(),
++                             GL_STREAM_DRAW);
++            glDrawElements(mode, GLsizei(idx.size()), GL_UNSIGNED_INT, nullptr);
+         } else {
+             glDrawArrays(mode, 0, GLsizei(as.draw_count));
+         }
+@@ -672,23 +691,217 @@ private:
+         GLint ok = 0;
+         GLFN(GetShaderiv)(s, GL_COMPILE_STATUS, &ok);
+         if (!ok) {
+-            char log[512];
++            static char log[4096];
+             GLFN(GetShaderInfoLog)(s, sizeof(log), nullptr, log);
+-            LOGE("gl: shader compile failed: %s", log);
++            LOGE("gl: %s shader compile failed: %s", type == GL_VERTEX_SHADER ? "vertex" : "fragment", log);
+             GLFN(DeleteShader)(s);
+             return 0;
+         }
+         return s;
+     }
+ 
+-    RenderTarget* EnsureTarget(const Surface& s) {
++    GlProgram* EnsureProgram(const State& s, const Assembled& a, const GlslDraw& d, const PixelKey& pk,
++                             uint64_t pkey) {
++        if (d.program && !s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
++        uint64_t key = GlslProgramKey(s, a, d, pkey);
++        auto it = progs_.find(key);
++        if (it != progs_.end()) return &it->second;
++        // a title this size settles on a few hundred: a sweep starts the cache over rather than grow without bound
++        if (progs_.size() > kProgramsKept) {
++            for (auto& [k, p] : progs_) GLFN(DeleteProgram)(p.id);
++            progs_.clear();
++        }
++        std::string vs = GlslVertex(s, d);
++        std::string fs = GlslFragment(s, pk);
++        GLuint v = Compile(GL_VERTEX_SHADER, vs.c_str());
++        GLuint f = Compile(GL_FRAGMENT_SHADER, fs.c_str());
++        if (!v || !f) {
++            if (v) GLFN(DeleteShader)(v);
++            if (f) GLFN(DeleteShader)(f);
++            return nullptr;
++        }
++        GlProgram p;
++        p.id = GLFN(CreateProgram)();
++        GLFN(AttachShader)(p.id, v);
++        GLFN(AttachShader)(p.id, f);
++        GLFN(LinkProgram)(p.id);
++        GLFN(DeleteShader)(v);
++        GLFN(DeleteShader)(f);
++        GLint linked = 0;
++        GLFN(GetProgramiv)(p.id, GL_LINK_STATUS, &linked);
++        if (!linked) {
++            char log[4096];
++            GLFN(GetProgramInfoLog)(p.id, sizeof(log), nullptr, log);
++            LOGE("gl: link failed: %s", log);
++            GLFN(DeleteProgram)(p.id);
++            return nullptr;
++        }
++        GLFN(UseProgram)(p.id);
++        // the blocks both stages read, each at the binding point Init gave its buffer
++        GLuint dc = GLFN(GetUniformBlockIndex)(p.id, "DC");
++        if (dc != GL_INVALID_INDEX) GLFN(UniformBlockBinding)(p.id, dc, kUniformBlockDraw);
++        GLuint vc = GLFN(GetUniformBlockIndex)(p.id, "VC");
++        if (vc != GL_INVALID_INDEX) GLFN(UniformBlockBinding)(p.id, vc, kUniformBlockVertex);
++        for (int i = 0; i < 4; i++) {
++            GLint loc = GLFN(GetUniformLocation)(p.id, ("tex" + std::to_string(i)).c_str());
++            if (loc >= 0) GLFN(Uniform1i)(loc, i);
++        }
++        auto ins = progs_.emplace(key, p);
++        return &ins.first->second;
++    }
++
++    void UploadConstants(const DrawConstants& c, const State& s) {
++        GLFN(BindBuffer)(GL_UNIFORM_BUFFER, ubo_dc_);
++        GLFN(BufferData)(GL_UNIFORM_BUFFER, GLsizeiptr(sizeof(c)), &c, GL_STREAM_DRAW);
++        if (std::memcmp(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc)) != 0) {
++            GLFN(BindBuffer)(GL_UNIFORM_BUFFER, ubo_vc_);
++            GLFN(BufferData)(GL_UNIFORM_BUFFER, GLsizeiptr(kVertexConstants * 16), s.vsc.data(), GL_STREAM_DRAW);
++            last_vsc_ = s.vsc;
++        }
++        GLFN(BindBuffer)(GL_UNIFORM_BUFFER, 0);
++    }
++
++    // the draw's vertices as one float4 per register the shader reads, in register order
++    bool BuildVertices(const Assembled& as, uint32_t nregs, std::vector<float>& verts, std::vector<uint32_t>& idx) {
++        verts.resize(size_t(as.vertex_count) * nregs * 4);
++        if (!as.vertices.empty()) {
++            std::memcpy(verts.data(), as.vertices.data(), std::min(verts.size(), as.vertices.size()) * sizeof(float));
++        } else {
++            int ordinal[16];
++            int n = 0;
++            for (int r = 0; r < 16; r++) ordinal[r] = ((as.regs >> r) & 1) ? n++ : -1;
++            for (uint32_t v = 0; v < as.vertex_count; v++) {
++                for (int r = 0; r < 16; r++) {
++                    if (ordinal[r] < 0) continue;
++                    if (!ReadRawElement(as, r, v, &verts[(size_t(v) * nregs + size_t(ordinal[r])) * 4])) {
++                        LOG_FIRST(8, "gl: vertex register v%d unreadable", r);
++                        return false;
++                    }
++                }
++            }
++        }
++        if (as.index_count > 0 && as.index_src) {
++            idx.resize(as.index_count);
++            const auto* p16 = static_cast<const uint16_t*>(as.index_src);
++            const auto* p32 = static_cast<const uint32_t*>(as.index_src);
++            for (uint32_t i = 0; i < as.index_count; i++) {
++                int64_t v = int64_t(as.index16 ? p16[i] : p32[i]) + as.base_vertex;
++                idx[i] = v < 0 ? 0 : uint32_t(v);
++            }
++        }
++        return true;
++    }
++
++    // a raw stream element as the input assembler and the vertex shader's decode leave it
++    static bool ReadRawElement(const Assembled& as, int reg, uint32_t v, float* out) {
++        const auto& el = as.elements[size_t(reg)];
++        const auto& buf = as.buffers[el.buffer];
++        if (!buf.src || !buf.stride) return false;
++        size_t need = 0;
++        switch (el.format) {
++            case DXGI_FORMAT_R32G32B32A32_FLOAT: need = 16; break;
++            case DXGI_FORMAT_R32G32B32_FLOAT: need = 12; break;
++            case DXGI_FORMAT_R32G32_FLOAT:
++            case DXGI_FORMAT_R16G16B16A16_SNORM:
++            case DXGI_FORMAT_R16G16B16A16_SINT: need = 8; break;
++            case DXGI_FORMAT_R32_FLOAT:
++            case DXGI_FORMAT_R32_UINT:
++            case DXGI_FORMAT_R16G16_SNORM:
++            case DXGI_FORMAT_R16G16_SINT:
++            case DXGI_FORMAT_R8G8B8A8_UNORM:
++            case DXGI_FORMAT_B8G8R8A8_UNORM: need = 4; break;
++            case DXGI_FORMAT_R16_SNORM:
++            case DXGI_FORMAT_R16_SINT:
++            case DXGI_FORMAT_R8G8_UNORM: need = 2; break;
++            case DXGI_FORMAT_R8_UNORM: need = 1; break;
++            default: return false;
++        }
++        size_t at = size_t(v) * buf.stride + el.offset;
++        if (at + need > buf.bytes) return false;
++        const uint8_t* p = buf.src + at;
++        uint32_t decode = uint32_t(as.decode >> (reg * 4)) & 15;
++        auto shorts = [&](int n, float* o) {
++            for (int i = 0; i < n; i++) {
++                int16_t s;
++                std::memcpy(&s, p + i * 2, 2);
++                o[i] = s;
++            }
++        };
++        auto norm_shorts = [&](int n, float* o) {
++            for (int i = 0; i < n; i++) {
++                int16_t s;
++                std::memcpy(&s, p + i * 2, 2);
++                o[i] = std::max(s / 32767.0f, -1.0f);
++            }
++        };
++        out[0] = out[1] = out[2] = 0.0f;
++        out[3] = 1.0f;
++        switch (el.format) {
++            case DXGI_FORMAT_R32G32B32A32_FLOAT: std::memcpy(out, p, 16); break;
++            case DXGI_FORMAT_R32G32B32_FLOAT: std::memcpy(out, p, 12); break;
++            case DXGI_FORMAT_R32G32_FLOAT: std::memcpy(out, p, 8); break;
++            case DXGI_FORMAT_R32_FLOAT: std::memcpy(out, p, 4); break;
++            case DXGI_FORMAT_R32_UINT: {  // NORMPACKED3, 11:11:10 signed
++                uint32_t u;
++                std::memcpy(&u, p, 4);
++                int32_t x = int32_t(u << 21) >> 21, y = int32_t(u << 10) >> 21, z = int32_t(u) >> 22;
++                out[0] = std::max(x / 1023.0f, -1.0f);
++                out[1] = std::max(y / 1023.0f, -1.0f);
++                out[2] = std::max(z / 511.0f, -1.0f);
++                break;
++            }
++            case DXGI_FORMAT_R16G16B16A16_SNORM:
++                norm_shorts(4, out);
++                if (decode == kDecodeW1) out[3] = 1.0f;
++                break;
++            case DXGI_FORMAT_R16G16_SNORM: norm_shorts(2, out); break;
++            case DXGI_FORMAT_R16_SNORM:
++                norm_shorts(1, out);
++                out[1] = 0.0f;
++                break;
++            case DXGI_FORMAT_R16G16B16A16_SINT:
++                shorts(4, out);
++                if (decode == kDecodeIntW1) out[3] = 1.0f;
++                break;
++            case DXGI_FORMAT_R16G16_SINT: shorts(2, out); break;
++            case DXGI_FORMAT_R16_SINT:
++                shorts(1, out);
++                out[1] = 0.0f;
++                break;
++            case DXGI_FORMAT_R8G8B8A8_UNORM:
++                for (int i = 0; i < 4; i++) out[i] = p[i] / 255.0f;
++                if (decode == kDecodeW1) out[3] = 1.0f;
++                break;
++            case DXGI_FORMAT_R8G8_UNORM:
++                out[0] = p[0] / 255.0f;
++                out[1] = p[1] / 255.0f;
++                break;
++            case DXGI_FORMAT_R8_UNORM:
++                out[0] = p[0] / 255.0f;
++                out[1] = 0.0f;
++                break;
++            case DXGI_FORMAT_B8G8R8A8_UNORM:
++                out[0] = p[2] / 255.0f;
++                out[1] = p[1] / 255.0f;
++                out[2] = p[0] / 255.0f;
++                out[3] = p[3] / 255.0f;
++                break;
++            default: return false;
++        }
++        return true;
++    }
++
++    RenderTarget* EnsureTarget(const State& s) {
++        // the colour target, or the depth one for a depth only pass
++        uint32_t key = s.rt.data ? s.rt.data : s.zs.data;
+         uint32_t w = width_, h = height_;
+-        SurfaceSize(s, w, h);
++        if (s.rt.header) SurfaceSize(s.rt, w, h);
++        else if (s.zs.header) SurfaceSize(s.zs, w, h);
+         if (!w || !h) {
+             w = width_;
+             h = height_;
+         }
+-        auto& rt = targets_[s.data];
++        auto& rt = targets_[key];
+         if (rt.fbo && rt.w == w && rt.h == h) return &rt;
+         if (rt.fbo) {
+             GLFN(DeleteFramebuffers)(1, &rt.fbo);
+@@ -702,6 +915,8 @@ private:
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+ 
+         GLFN(GenRenderbuffers)(1, &rt.depth);
+         GLFN(BindRenderbuffer)(GL_RENDERBUFFER, rt.depth);
+@@ -711,84 +926,168 @@ private:
+         GLFN(BindFramebuffer)(GL_FRAMEBUFFER, rt.fbo);
+         GLFN(FramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt.color, 0);
+         GLFN(FramebufferRenderbuffer)(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rt.depth);
++        GLenum status = GLFN(CheckFramebufferStatus)(GL_FRAMEBUFFER);
++        if (status != GL_FRAMEBUFFER_COMPLETE) LOGE("gl: target %08X incomplete: %04X", key, status);
+         return &rt;
+     }
+ 
+-    GLuint EnsureTexture(uint32_t header, uint32_t pal_header, const std::array<uint32_t, kTssCount>& tss) {
++    // the stage's texture, its shader side and extent. A render target this backend made is sampled where it was drawn
++    StageBinding BindStageTexture(const State& s, int stage, const RenderTarget* current) {
++        StageBinding b;
++        if (!s.textures[size_t(stage)]) return b;
+         TextureDesc d;
+-        if (!Describe(header, d) || !d.data) return 0;
+-        uint64_t epoch = DirtyEpoch(d.data);
++        if (!Describe(s.textures[size_t(stage)], d)) return b;
++        auto tit = targets_.find(d.data);
++        if (tit != targets_.end() && tit->second.fbo && !d.cube && d.depth == 1) {
++            b.info.kind = kTex2D;
++            b.info.flags |= kTexTarget;
++            b.info.rect = d.linear ? 1 : 0;
++            b.width = tit->second.w;
++            b.height = tit->second.h;
++            // sampling what is being drawn is undefined in GL: leave the unit unbound for this draw
++            if (&tit->second != current) b.id = tit->second.color;
++            return b;
++        }
++        const FormatInfo& fi = Format(d.format);
++        b.info.kind = d.cube ? kTexCube : d.depth > 1 ? kTex3D : kTex2D;
++        b.info.rect = d.linear ? 1 : 0;
++        if (fi.depth) b.info.shadow = ShadowKind(d.format);
++        b.width = d.width;
++        b.height = d.height;
++        b.id = EnsureTexture(s, d, stage);
++        return b;
++    }
++
++    GLuint EnsureTexture(const State& s, const TextureDesc& d, int stage) {
++        const uint8_t* guest = mem::Base() ? mem::Base() + d.data : nullptr;
++        if (!guest) return 0;
++        const uint32_t* pal = nullptr;
++        uint64_t pal_sig = 0;
++        if (s.palettes[size_t(stage)] && mem::Base()) {
++            uint32_t pal_data = 0;
++            std::memcpy(&pal_data, mem::Base() + s.palettes[size_t(stage)] + 4, 4);
++            if (pal_data) {
++                pal = reinterpret_cast<const uint32_t*>(mem::Base() + pal_data);
++                pal_sig = DirtyEpoch(pal_data);
++            }
++        }
++        uint32_t kind = d.cube ? 1 : d.depth > 1 ? 2 : 0;
++        uint64_t sig = DirtyEpoch(d.data) ^ Hash(&pal_sig, sizeof(pal_sig));
+         auto& entry = textures_[d.data];
++        GLenum target = kind == 1 ? GL_TEXTURE_CUBE_MAP : kind == 2 ? GL_TEXTURE_3D : GL_TEXTURE_2D;
+         if (!entry.id || entry.width != d.width || entry.height != d.height || entry.format != d.format ||
+-            entry.epoch != epoch) {
++            entry.kind != kind || entry.sig != sig) {
+             if (!entry.id) glGenTextures(1, &entry.id);
+             entry.width = d.width;
+             entry.height = d.height;
+             entry.format = d.format;
+-            entry.epoch = epoch;
+-
+-            const uint8_t* guest = mem::Base() ? mem::Base() + d.data : nullptr;
+-            if (!guest) return 0;
+-            const uint32_t* pal = nullptr;
+-            if (pal_header && mem::Base()) {
+-                uint32_t pal_data = 0;
+-                std::memcpy(&pal_data, mem::Base() + pal_header + 4, 4);
+-                if (pal_data) pal = reinterpret_cast<const uint32_t*>(mem::Base() + pal_data);
+-            }
+-
++            entry.kind = kind;
++            entry.sig = sig;
++            glBindTexture(target, entry.id);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+             const FormatInfo& fi = Format(d.format);
+-            std::vector<uint8_t> px;
+-            uint32_t pitch = 0;
+-            DecodeLevel(d, 0, 0, guest, pal, px, pitch);
++            uint32_t faces = d.cube ? 6 : 1;
++            for (uint32_t f = 0; f < faces; f++) {
++                std::vector<uint8_t> px;
++                uint32_t pitch = 0;
++                DecodeLevel(d, 0, f, guest, pal, px, pitch);
++                if (kind == 2) {
++                    UploadVolume(d, fi, px);
++                } else {
++                    UploadLevel(GLenum(target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target), d,
++                                fi, px);
++                }
++            }
++        } else {
++            glBindTexture(target, entry.id);
++        }
++        const auto& tss = s.tss[size_t(stage)];
++        glTexParameteri(target, GL_TEXTURE_WRAP_S, GLint(WrapMode(tss[kTssAddressU])));
++        glTexParameteri(target, GL_TEXTURE_WRAP_T, GLint(WrapMode(tss[kTssAddressV])));
++        if (target != GL_TEXTURE_2D) glTexParameteri(target, GL_TEXTURE_WRAP_R, GLint(WrapMode(tss[kTssAddressW])));
++        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, tss[kTssMinFilter] == 1 ? GL_NEAREST : GL_LINEAR);
++        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, tss[kTssMagFilter] == 1 ? GL_NEAREST : GL_LINEAR);
++        return entry.id;
++    }
+ 
+-            glBindTexture(GL_TEXTURE_2D, entry.id);
+-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+-            if (fi.host == Host::BC1 || fi.host == Host::BC2 || fi.host == Host::BC3) {
+-                const BcFormat bc = fi.host == Host::BC1 ? BcFormat::BC1
+-                                    : fi.host == Host::BC2 ? BcFormat::BC2
+-                                                           : BcFormat::BC3;
+-                if (s3tc_ && px.size() >= BcLevelBytes(bc, d.width, d.height)) {
++    // one 2D level (or a cube face) as Host describes it
++    void UploadLevel(GLenum target, const TextureDesc& d, const FormatInfo& fi, const std::vector<uint8_t>& px) {
++        const uint32_t w = d.width, h = d.height;
++        if (fi.compressed && fi.host != Host::None) {
++            const BcFormat bc = fi.host == Host::BC1 ? BcFormat::BC1 : fi.host == Host::BC2 ? BcFormat::BC2 : BcFormat::BC3;
++            if (px.size() >= BcLevelBytes(bc, w, h)) {
++                if (s3tc_) {
+                     GLenum fmt = bc == BcFormat::BC1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+                                  : bc == BcFormat::BC2 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+                                                        : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+-                    GLFN(CompressedTexImage2D)(GL_TEXTURE_2D, 0, fmt, GLsizei(d.width), GLsizei(d.height), 0,
+-                                               GLsizei(px.size()), px.data());
+-                } else if (px.size() >= BcLevelBytes(bc, d.width, d.height)) {
+-                    // No S3TC on this driver (mobile GLES): expand the blocks on the CPU
+-                    std::vector<uint8_t> rgba(size_t(d.width) * d.height * 4);
+-                    DecodeBcToRgba8(bc, px.data(), d.width, d.height, rgba.data());
+-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_RGBA,
+-                                 GL_UNSIGNED_BYTE, rgba.data());
++                    GLFN(CompressedTexImage2D)(target, 0, fmt, GLsizei(w), GLsizei(h), 0, GLsizei(px.size()), px.data());
++                    return;
+                 }
+-            } else if (fi.host == Host::BGRA8 && !px.empty()) {
++                // no S3TC on this driver (mobile GLES): expand the blocks on the CPU
++                std::vector<uint8_t> rgba(size_t(w) * h * 4);
++                DecodeBcToRgba8(bc, px.data(), w, h, rgba.data());
++                glTexImage2D(target, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++            }
++            return;
++        }
++        if (fi.depth) {
++            // depth as the normalized float the console stores: the shader compares it to the clip depth itself
++            glTexImage2D(target, 0, GL_R32F, GLsizei(w), GLsizei(h), 0, GL_RED, GL_FLOAT, px.data());
++            return;
++        }
++        if (px.empty()) return;
+ #if defined(XBE_GLES)
+-                // ES 3.x takes no GL_BGRA upload format, so hand the driver RGBA
+-                for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
+-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_RGBA,
+-                             GL_UNSIGNED_BYTE, px.data());
++        // ES 3.x takes no GL_BGRA upload format, so hand the driver RGBA
++        std::vector<uint8_t> rgba(px);
++        for (size_t i = 0; i + 3 < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
++        glTexImage2D(target, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+ #else
+-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GLsizei(d.width), GLsizei(d.height), 0, GL_BGRA,
+-                             GL_UNSIGNED_BYTE, px.data());
++        glTexImage2D(target, 0, GL_RGBA8, GLsizei(w), GLsizei(h), 0, GL_BGRA, GL_UNSIGNED_BYTE, px.data());
+ #endif
+-            }
+-        } else {
+-            glBindTexture(GL_TEXTURE_2D, entry.id);
++    }
++
++    // a 3D texture's level 0: its slices follow one another, as DecodeLevel leaves them
++    void UploadVolume(const TextureDesc& d, const FormatInfo& fi, const std::vector<uint8_t>& px) {
++        uint32_t w = d.width, h = d.height, z = d.depth;
++        std::vector<uint8_t> rgba;
++        const uint8_t* data = px.data();
++        if (fi.compressed && fi.host != Host::None) {
++            const BcFormat bc = fi.host == Host::BC1 ? BcFormat::BC1 : fi.host == Host::BC2 ? BcFormat::BC2 : BcFormat::BC3;
++            size_t slice = BcLevelBytes(bc, w, h);
++            if (px.size() < slice * z) return;
++            rgba.resize(size_t(w) * h * z * 4);
++            for (uint32_t s = 0; s < z; s++)
++                DecodeBcToRgba8(bc, px.data() + slice * s, w, h, rgba.data() + size_t(w) * h * 4 * s);
++            data = rgba.data();
++        } else if (fi.depth) {
++            GLFN(TexImage3D)(GL_TEXTURE_3D, 0, GL_R32F, GLsizei(w), GLsizei(h), GLsizei(z), 0, GL_RED, GL_FLOAT,
++                             px.data());
++            return;
+         }
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GLint(WrapMode(tss[kTssAddressU])));
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GLint(WrapMode(tss[kTssAddressV])));
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, tss[kTssMinFilter] == 1 ? GL_NEAREST : GL_LINEAR);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, tss[kTssMagFilter] == 1 ? GL_NEAREST : GL_LINEAR);
+-        return entry.id;
++#if defined(XBE_GLES)
++        rgba.assign(data, data + size_t(w) * h * z * 4);
++        for (size_t i = 0; i + 3 < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
++        data = rgba.data();
++        GLFN(TexImage3D)(GL_TEXTURE_3D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), GLsizei(z), 0, GL_RGBA, GL_UNSIGNED_BYTE,
++                         data);
++#else
++        GLFN(TexImage3D)(GL_TEXTURE_3D, 0, GL_RGBA8, GLsizei(w), GLsizei(h), GLsizei(z), 0, GL_BGRA, GL_UNSIGNED_BYTE,
++                         data);
++#endif
+     }
+ 
++    static constexpr size_t kProgramsKept = 512;
++    static constexpr uint32_t kVertexConstants = 192;  // c-96 to c95
++
+ #if !defined(XBE_GLES)
+     GlProcs gl_;
+ #endif
+     bool s3tc_ = false;
+     uint32_t width_ = 640, height_ = 480;
+-    GLuint prog_ = 0, vao_ = 0, vbo_ = 0, ibo_ = 0;
+-    GLint u_mvp_ = -1, u_viewport_ = -1, u_pretrans_ = -1;
+-    GLint u_tex0_ = -1, u_has_tex0_ = -1, u_alpha_test_ = -1, u_alpha_ref_ = -1;
++    GLuint vao_ = 0, vbo_ = 0, ibo_ = 0;
++    GLuint ubo_dc_ = 0, ubo_vc_ = 0;
++    std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
++    std::unordered_map<uint64_t, GlProgram> progs_;
+     std::unordered_map<uint32_t, RenderTarget> targets_;
+     std::unordered_map<uint32_t, CachedTex> textures_;
+ };
+diff --git a/runtime/gpu/glsl_shaders.cpp b/runtime/gpu/glsl_shaders.cpp
+new file mode 100644
+index 0000000..5e4c34b
+--- /dev/null
++++ b/runtime/gpu/glsl_shaders.cpp
+@@ -0,0 +1,1026 @@
++#include "gpu/glsl_shaders.h"
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++
++namespace gpu {
++
++namespace {
++
++std::string F(const char* fmt, ...) {
++    char buf[2048];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, ap);
++    va_end(ap);
++    return buf;
++}
++
++// The constant blocks both stages read: DrawConstants in shaders.h, member for member. Every member is a
++// float4 or a matrix, so std140 lays them out exactly where the C++ struct puts them.
++const char* kCommonBlocks = R"(
++layout(std140) uniform VC { vec4 c[192]; };
++layout(std140) uniform DC {
++    vec4 surf;
++    vec4 fogp;
++    vec4 fogcolor;
++    vec4 misc;
++    vec4 pc[18];
++    vec4 tfactor;
++    vec4 texsize[4];
++    vec4 bumpmat[4];
++    vec4 bumplum[4];
++    mat4 wvp;
++    vec4 ext;
++    vec4 spread[4];
++    mat4 wv;
++    mat4 wvn;
++    mat4 tm[4];
++    vec4 mat[5];
++    vec4 amb;
++    vec4 lt[56];
++    vec4 rtshift;
++    vec4 zparams;
++};
++)";
++
++const char* kVsHelpers = R"(
++vec4 mac_mul(vec4 a, vec4 b) {
++    return (all(equal(a, vec4(0.0))) || all(equal(b, vec4(0.0)))) ? vec4(0.0) : a * b;
++}
++int mac_arl(float v) { return int(floor(v + 1e-3)); }
++// magnitude clamped between 1 / 2^64 and 2^64, sign kept
++float magclamp(float v) { float m = clamp(abs(v), 5.42101e-20, 1.84467e19); return v < 0.0 ? -m : m; }
++vec4 ilu_rcp(float v) { return vec4(1.0 / v); }
++vec4 ilu_rcc(float v) { return vec4(magclamp(1.0 / v)); }
++vec4 ilu_rsq(float v) { return vec4(v == 0.0 ? uintBitsToFloat(0x7F800000u) : inversesqrt(abs(v))); }
++// 2^floor(v), fraction, 2^v
++vec4 ilu_exp(float v) {
++    float whole = floor(v);
++    return vec4(exp2(whole), v - whole, exp2(v), 1.0);
++}
++// exponent, mantissa, log2 of |v|; zero logs to negative infinity
++vec4 ilu_log(float v) {
++    float mag = abs(v), l2 = log2(mag), ex = floor(l2);
++    return mag == 0.0 ? vec4(uintBitsToFloat(0xFF800000u), 1.0, uintBitsToFloat(0xFF800000u), 1.0)
++                      : vec4(ex, mag / exp2(ex), l2, 1.0);
++}
++// power clamped to 128 less 1/256
++vec4 ilu_lit(vec4 s) {
++    const float cap = 127.99609375;
++    float diffuse = max(s.x, 0.0);
++    float spec = exp2(clamp(s.w, -cap, cap) * log2(max(s.y, 0.0)));
++    return vec4(1.0, diffuse, diffuse > 0.0 ? spec : 0.0, 1.0);
++}
++float fogfactor(float d) {
++    if (fogp.w == 3.0) return (fogp.y - d) / (fogp.y - fogp.x);
++    if (fogp.w == 1.0) return exp(-d * fogp.z);
++    if (fogp.w == 2.0) return exp(-(d * fogp.z) * (d * fogp.z));
++    return 1.0;
++}
++// screen position to the clip position OpenGL wants: y is stored down, depth 0..1 is mapped to -w..w
++vec4 glclip(vec4 p) {
++    return vec4((p.x * 2.0 / surf.x - 1.0) * p.w, (1.0 - p.y * 2.0 / surf.y) * p.w,
++                (2.0 * p.z - 1.0) * p.w, p.w);
++}
++)";
++
++const char* kPsHelpers = R"(
++// unorm to byte b, less lo under 128 or hi from 128, over d
++vec3 sbyte(vec3 u, float lo, float hi, float d) { vec3 b = u * 255.0; return (b - vec3(greaterThanEqual(b, vec3(128.0))) * hi -
++                                                                           vec3(lessThan(b, vec3(128.0))) * lo) / d; }
++// the sampler compare D3D's SampleCmp does, with the console's depth in 0..1
++float shadowtest(float d, float r) {
++    int f = int(misc.z);
++    bool ok = f == 0 ? false : f == 1 ? d < r : f == 2 ? d == r : f == 3 ? d <= r : f == 4 ? d > r
++            : f == 5 ? d != r : f == 6 ? d >= r : true;
++    return ok ? 1.0 : 0.0;
++}
++vec4 shadow(sampler2D t, vec2 uv, float z, int fmt) {
++    float mx = fmt == 2 ? 65535.0 : 16777215.0;
++    return vec4(shadowtest(texture(t, uv).r, clamp(z, 0.0, mx) / mx));
++}
++void alphatest(float a) {
++    int f = int(misc.y);
++    int v = int(round(a * 255.0)), r = int(misc.x);
++    bool ok = f == 0 ? false : f == 1 ? v < r : f == 2 ? v == r : f == 3 ? v <= r : f == 4 ? v > r
++            : f == 5 ? v != r : f == 6 ? v >= r : true;
++    if (!ok) discard;
++}
++)";
++
++// a screen quad's far edges were pulled out to the target: take that stretch back out of the coordinates
++const char* kPsUnstretch = R"(
++vec4 unstretch(vec4 t, vec4 e) {
++    vec2 d = e.zw - e.xy, g = vec2(dFdx(e.x), dFdy(e.y));
++    return t + (d.x != 0.0 ? d.x / g.x * dFdx(t) : vec4(0.0)) + (d.y != 0.0 ? d.y / g.y * dFdy(t) : vec4(0.0));
++}
++)";
++
++// vertex programs
++
++struct Tok {
++    const uint32_t* t;
++    uint32_t f(int sub, int bit, int len) const { return (t[sub] >> bit) & ((1u << len) - 1); }
++};
++
++const char* kMask[16] = {"", "w", "z", "zw", "y", "yw", "yz", "yzw", "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw"};
++const char* kLanes[5] = {"", "x", "xy", "xyz", "xyzw"};
++const char* kOut[16] = {"oPos", "", "", "oD0", "oD1", "oFog", "oPts", "oB0", "oB1", "oT0", "oT1", "oT2", "oT3", "", "", ""};
++
++std::string InputAttr(int reg) { return F("v%d", reg); }
++
++// operand A 0, B 1, C 2
++std::string Src(const Tok& k, int which, uint16_t regs) {
++    uint32_t neg, sw[4], reg, mux;
++    if (which == 0) {
++        neg = k.f(1, 8, 1);
++        sw[0] = k.f(1, 6, 2), sw[1] = k.f(1, 4, 2), sw[2] = k.f(1, 2, 2), sw[3] = k.f(1, 0, 2);
++        reg = k.f(2, 28, 4), mux = k.f(2, 26, 2);
++    } else if (which == 1) {
++        neg = k.f(2, 25, 1);
++        sw[0] = k.f(2, 23, 2), sw[1] = k.f(2, 21, 2), sw[2] = k.f(2, 19, 2), sw[3] = k.f(2, 17, 2);
++        reg = k.f(2, 13, 4), mux = k.f(2, 11, 2);
++    } else {
++        neg = k.f(2, 10, 1);
++        sw[0] = k.f(2, 8, 2), sw[1] = k.f(2, 6, 2), sw[2] = k.f(2, 4, 2), sw[3] = k.f(2, 2, 2);
++        reg = k.f(2, 0, 2) << 2 | k.f(3, 30, 2), mux = k.f(3, 28, 2);
++        uint32_t ilu = k.f(1, 25, 3);
++        if (ilu >= 2 && ilu <= 6) sw[1] = sw[2] = sw[3] = sw[0];  // scalar ops read x
++    }
++    // mux: 1 temporary (R12 reads oPos), 2 input, 3 constant
++    std::string base;
++    if (mux == 1) {
++        base = reg == 12 ? "oPos" : F("R%u", reg);
++    } else if (mux == 2) {
++        uint32_t v = k.f(1, 9, 4);
++        base = (regs >> v) & 1 ? InputAttr(int(v))
++                               : (v == 3 ? std::string("vec4(1.0, 1.0, 1.0, 1.0)") : std::string("vec4(0.0, 0.0, 0.0, 1.0)"));
++    } else {
++        uint32_t cr = k.f(1, 13, 8);
++        base = k.f(3, 1, 1) ? F("c[clamp(a0 + %u, 0, 191)]", cr) : F("c[%u]", cr);
++    }
++    const char* xyzw = "xyzw";
++    return F("(%s(%s).%c%c%c%c)", neg ? "-" : "", base.c_str(), xyzw[sw[0]], xyzw[sw[1]], xyzw[sw[2]], xyzw[sw[3]]);
++}
++
++// MAC opcodes from 1: mov mul add mad dp3 dph dp4 dst min max slt sge arl
++std::string MacExpr(uint32_t op, const std::string& a, const std::string& b, const std::string& c) {
++    switch (op) {
++        case 1: return a;
++        case 2: return "mac_mul(" + a + ", " + b + ")";
++        case 3: return "(" + a + " + " + c + ")";
++        case 4: return "(mac_mul(" + a + ", " + b + ") + " + c + ")";
++        case 5: return "vec4(dot(" + a + ".xyz, " + b + ".xyz))";
++        case 6: return "vec4(dot(vec4(" + a + ".xyz, 1.0), " + b + "))";
++        case 7: return "vec4(dot(" + a + ", " + b + "))";
++        case 8: return "vec4(1.0, " + a + ".y * " + b + ".y, " + a + ".z, " + a + ".w)";
++        case 9: return "min(" + a + ", " + b + ")";
++        case 10: return "max(" + a + ", " + b + ")";
++        case 11: return "vec4(lessThan(" + a + ", " + b + "))";
++        case 12: return "vec4(greaterThanEqual(" + a + ", " + b + "))";
++        case 13: return a;
++        default: return "vec4(0.0)";
++    }
++}
++
++// ILU opcodes from 1: mov rcp rcc rsq exp log lit
++std::string IluExpr(uint32_t op, const std::string& c) {
++    switch (op) {
++        case 1: return c;
++        case 2: return "ilu_rcp(" + c + ".x)";
++        case 3: return "ilu_rcc(" + c + ".x)";
++        case 4: return "ilu_rsq(" + c + ".x)";
++        case 5: return "ilu_exp(" + c + ".x)";
++        case 6: return "ilu_log(" + c + ".x)";
++        case 7: return "ilu_lit(" + c + ")";
++        default: return "vec4(0.0)";
++    }
++}
++
++std::string RegDest(uint32_t r) { return r == 12 ? "oPos" : F("R%u", r); }
++
++std::string VsInputs(uint16_t regs) {
++    std::string s;
++    int loc = 0;
++    for (int r = 0; r < 16; r++) {
++        if (!((regs >> r) & 1)) continue;
++        s += F("layout(location = %d) in vec4 v%d;\n", loc++, r);
++    }
++    return s;
++}
++
++const char* kVsPrologue = R"(
++    int a0 = 0;
++    vec4 R0 = vec4(0.0), R1 = vec4(0.0), R2 = vec4(0.0), R3 = vec4(0.0), R4 = vec4(0.0), R5 = vec4(0.0);
++    vec4 R6 = vec4(0.0), R7 = vec4(0.0), R8 = vec4(0.0), R9 = vec4(0.0), R10 = vec4(0.0), R11 = vec4(0.0);
++    vec4 oPos = vec4(0.0);
++    vec4 oD0 = vec4(0.0, 0.0, 0.0, 1.0), oD1 = vec4(0.0), oB0 = vec4(0.0, 0.0, 0.0, 1.0), oB1 = vec4(0.0);
++    vec4 oFog = vec4(0.0), oPts = vec4(1.0);
++    vec4 oT0 = vec4(0.0, 0.0, 0.0, 1.0), oT1 = vec4(0.0, 0.0, 0.0, 1.0);
++    vec4 oT2 = vec4(0.0, 0.0, 0.0, 1.0), oT3 = vec4(0.0, 0.0, 0.0, 1.0);
++)";
++
++const char* kVsOut = R"(
++out vec4 vD0;
++out vec4 vD1;
++out vec4 vB0;
++out vec4 vB1;
++out vec4 vT0;
++out vec4 vT1;
++out vec4 vT2;
++out vec4 vT3;
++out float vFog;
++)";
++
++const char* kVsOutQuad = "out vec4 vE;\n";
++
++// the two paths' shared ending: pull the far edges out of the drawn position, then to clip space
++const char* kVsEpilogue = R"(
++    vec4 p = oPos;
++    p.w = magclamp(p.w);
++    [zscale]
++    [e0]
++    if (surf.w == 0.0 && abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;
++    if (surf.w == 0.0 && abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;
++    [e1]
++    gl_Position = glclip(p);
++    vD0 = clamp(oD0, 0.0, 1.0);
++    vD1 = clamp(oD1, 0.0, 1.0);
++    vB0 = clamp(oB0, 0.0, 1.0);
++    vB1 = clamp(oB1, 0.0, 1.0);
++    vT0 = oT0;
++    vT1 = oT1;
++    vT2 = oT2;
++    vT3 = oT3;
++    vFog = fogfactor(oFog.x);
++}
++)";
++
++// combiners
++
++struct In {
++    uint32_t reg, chan, mod;
++};
++In ParseIn(uint32_t v) { return {v & 0xF, v & 0x10, v & 0xE0}; }
++
++std::string Sat(const std::string& v) { return "clamp(" + v + ", 0.0, 1.0)"; }
++
++struct Ps {
++    explicit Ps(const PixelKey& key) : k(key) {}
++    const PixelKey& k;
++    int stage = 0;
++    std::string e, f;  // final combiner E F for EF_PROD
++    bool clamp_sum = false, inv_v1 = false, inv_r0 = false;
++    std::string code;
++
++    std::string Var(uint32_t reg) {
++        uint32_t flags = k.count >> 8;  // PS_COMBINERCOUNT flags: 0x10 unique C0 per stage, 0x100 unique C1
++        switch (reg) {
++            case 0: return "vec4(0.0)";
++            case 1: return F("pc[%d]", stage == 8 ? 16 : ((flags & 0x10) ? stage * 2 : 0));
++            case 2: return F("pc[%d]", stage == 8 ? 17 : ((flags & 0x100) ? stage * 2 + 1 : 1));
++            case 3: return "fogin";
++            case 4: return "v0";
++            case 5: return "v1";
++            case 8: return "t0";
++            case 9: return "t1";
++            case 10: return "t2";
++            case 11: return "t3";
++            case 12: return "r0";
++            case 13: return "r1";
++            case 14: {
++                std::string sum = F("vec4(%s.rgb + %s.rgb, 0.0)", inv_v1 ? "(1.0 - v1)" : "v1",
++                                    inv_r0 ? "(1.0 - r0)" : "r0");
++                return clamp_sum ? Sat(sum) : sum;
++            }
++            case 15: return "vec4(" + e + " * " + f + ", 0.0)";
++            default: return "vec4(0.0)";
++        }
++    }
++
++    std::string Input(In in, bool alpha) {
++        std::string r = Var(in.reg);
++        if (!alpha) r += in.chan ? ".aaa" : ".rgb";
++        else r += in.chan ? ".a" : ".b";
++        switch (in.mod) {
++            // PS_INPUTMAPPING
++            case 0x00: return "max(" + r + ", 0.0)";
++            case 0x20: return "(1.0 - " + Sat(r) + ")";
++            case 0x40: return "(2.0 * max(" + r + ", 0.0) - 1.0)";
++            case 0x60: return "(-2.0 * max(" + r + ", 0.0) + 1.0)";
++            case 0x80: return "(max(" + r + ", 0.0) - 0.5)";
++            case 0xA0: return "(-max(" + r + ", 0.0) + 0.5)";
++            case 0xC0: return r;
++            default: return "-" + r;
++        }
++    }
++
++    static std::string Map(const std::string& v, uint32_t m) {
++        switch (m) {
++            // PS_COMBINEROUTPUT bias and shift
++            case 0x08: return "(" + v + " - 0.5)";
++            case 0x10: return "(" + v + " * 2.0)";
++            case 0x18: return "((" + v + " - 0.5) * 2.0)";
++            case 0x20: return "(" + v + " * 4.0)";
++            case 0x30: return "(" + v + " / 2.0)";
++            default: return v;
++        }
++    }
++
++    static const char* Dest(uint32_t reg) {
++        switch (reg) {
++            case 4: return "v0";
++            case 5: return "v1";
++            case 8: return "t0";
++            case 9: return "t1";
++            case 10: return "t2";
++            case 11: return "t3";
++            case 12: return "r0";
++            case 13: return "r1";
++            default: return nullptr;
++        }
++    }
++
++    // rgb and alpha halves read the registers before either writes, so the writes come back to the caller
++    std::string Stage(uint32_t inputs, uint32_t output, bool alpha) {
++        In d = ParseIn(inputs & 0xFF), c = ParseIn((inputs >> 8) & 0xFF), b = ParseIn((inputs >> 16) & 0xFF),
++           a = ParseIn(inputs >> 24);
++        // fl: 1 cd dot, 2 ab dot, 4 mux, 0x38 mapping, 0x40 and 0x80 blue to alpha
++        uint32_t cd_dst = output & 0xF, ab_dst = (output >> 4) & 0xF, sum_dst = (output >> 8) & 0xF, fl = output >> 12;
++        const char* m = alpha ? "a" : "rgb";
++        const char* T = alpha ? "float" : "vec3";
++        const char* n = alpha ? "a" : "c";
++        std::string A = Input(a, alpha), B = Input(b, alpha), C = Input(c, alpha), D = Input(d, alpha);
++        std::string ab = (fl & 2) ? "dot(" + A + ", " + B + ")" : "(" + A + " * " + B + ")";
++        std::string cd = (fl & 1) ? "dot(" + C + ", " + D + ")" : "(" + C + " * " + D + ")";
++        uint32_t map = fl & 0x38;
++        code += F("%s ab%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(ab, map).c_str());
++        code += F("%s cd%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(cd, map).c_str());
++        std::string sum = (fl & 4)
++                              ? F("(%s ? %s(%s) : %s(%s))",
++                                  ((k.count >> 8) & 1) ? "r0.a >= 0.5" : "(uint(r0.a * 255.0) & 1u) == 1u", T, cd.c_str(), T,
++                                  ab.c_str())
++                              : "(" + ab + " + " + cd + ")";
++        code += F("%s ms%s = clamp(%s(%s), -1.0, 1.0);\n", T, n, T, Map(sum, map).c_str());
++        std::string post;
++        if (const char* r = Dest(ab_dst)) {
++            post += F("%s.%s = ab%s;\n", r, m, n);
++            if (!alpha && (fl & 0x80)) post += F("%s.a = abc.b;\n", r);
++        }
++        if (const char* r = Dest(cd_dst)) {
++            post += F("%s.%s = cd%s;\n", r, m, n);
++            if (!alpha && (fl & 0x40)) post += F("%s.a = cdc.b;\n", r);
++        }
++        if (const char* r = Dest(sum_dst)) post += F("%s.%s = ms%s;\n", r, m, n);
++        return post;
++    }
++};
++
++// a dot stage's operand: the source stage's rgb, raw or read back as signed bytes
++std::string DotInput(uint32_t map, uint32_t src) {
++    switch (map) {
++        case 1: return F("sbyte(t%u.rgb, 128.0, 128.0, 127.0)", src);
++        case 2: return F("sbyte(t%u.rgb, -0.5, 255.5, 127.5)", src);
++        case 3: return F("sbyte(t%u.rgb, 0.0, 256.0, 127.0)", src);
++        default: return F("t%u.rgb", src);
++    }
++}
++
++// stage i's coordinates as the title wrote them, over 0..1. The console draws half a pixel right and down of the
++// host unless a program writes positions raw: a render target is read where the console's offset puts it. GL targets
++// hold the guest image bottom row first, so a target's v runs the other way and its shift with it.
++std::string TexUv(const TexInfo& t, int i, const std::string& uv) {
++    std::string n = "(" + uv + ")";
++    if (t.rect) n += F(" / texsize[%d].xy", i);
++    n += F(" + texsize[%d].zw", i);
++    if (!(t.flags & kTexTarget)) return n;
++    std::string step = "dFdx(" + n + ") + dFdy(" + n + ")";
++    return F("vec2((%s).x, 1.0 - (%s).y) + vec2(rtshift[%d], -rtshift[%d]) * (%s)", n.c_str(), n.c_str(), i, i,
++             step.c_str());
++}
++
++// texture shader stage i, per its mode
++std::string TexFetch(const PixelKey& k, int i) {
++    uint32_t mode = (k.tex_modes >> (i * 5)) & 0x1F;
++    const TexInfo& t = k.tex[i];
++    uint32_t in = i == 1 ? 0 : i == 2 ? (k.input_texture >> 16) & 0xF : (k.input_texture >> 20) & 0xF;
++    uint32_t dm = i == 0 ? 0 : (k.dot_mapping >> ((i - 1) * 4)) & 0xF;
++    std::string tc = F("tc%d", i);
++    const char* q = tc.c_str();
++    auto put = [&](const std::string& v) { return F("vec4 t%d = %s;\n", i, v.c_str()); };
++    auto dp = [&](int n, int coord, uint32_t map, uint32_t src) {
++        return F("dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(map, src).c_str());
++    };
++    auto sample2 = [&](const std::string& uv) {
++        if (t.kind == kTex2D) return F("texture(tex%d, %s)", i, TexUv(t, i, uv).c_str());
++        if (t.kind == kTexCube) return F("texture(tex%d, vec3(%s, 1.0))", i, uv.c_str());
++        if (t.kind == kTex3D) return F("texture(tex%d, vec3(%s, 0.0))", i, uv.c_str());
++        return std::string("vec4(0.0, 0.0, 0.0, 1.0)");
++    };
++    auto sample3 = [&](const std::string& uvw) {
++        if (t.kind == kTex2D) return F("texture(tex%d, %s)", i, TexUv(t, i, "(" + uvw + ").xy").c_str());
++        if (t.kind == kTexCube || t.kind == kTex3D) return F("texture(tex%d, %s)", i, uvw.c_str());
++        return std::string("vec4(0.0, 0.0, 0.0, 1.0)");
++    };
++    auto depth = [&](const std::string& ref) {
++        std::string uv = TexUv(t, i, F("%s.xy / %s.w", q, q));
++        return put(F("shadow(tex%d, %s, %s, %d)", i, uv.c_str(), ref.c_str(), t.shadow));
++    };
++    std::string s;
++    switch (mode) {
++        // PS_TEXTUREMODES: 1 project2d, 2 project3d, 3 cubemap, 4 passthru, 5 clipplane, 6 and 7 bumpenvmap,
++        // 9 dot_st, 0xA dot_zw, 0xB dot_str, 0xC dot_str_cube, 0xD dot_str_3d, 0xE dot_str_cube,
++        // 0xF dpndnt_ar, 0x10 dpndnt_gb, 0x11 dotproduct
++        case 0: return put("vec4(0.0, 0.0, 0.0, 1.0)");
++        case 1: return t.shadow ? depth("0.0") : put(sample2(F("%s.xy / %s.w", q, q)));
++        case 2: return t.shadow ? depth(F("%s.z / %s.w", q, q)) : put(sample3(F("%s.xyz / %s.w", q, q)));
++        case 3: return put(sample3(tc + ".xyz"));
++        case 4: return put(tc);
++        case 5:  // clip plane: a set compare_mode bit kills at >= 0, a clear one below 0
++            s = put("vec4(0.0)");
++            for (int j = 0; j < 4; j++)
++                s += F("if (%s.%c %s 0.0) discard;\n", q, "xyzw"[j], ((k.compare_mode >> (i * 4 + j)) & 1) ? ">=" : "<");
++            return s;
++        case 6:
++        case 7:  // bump env map: signed du dv through the 2x2 matrix, 7 scales by luminance
++            s = F("vec2 duv%d = sbyte(t%u.bgr, 0.0, 256.0, 127.0).xy;\n", i, in);
++            s += put(sample2(F("%s.xy + vec2(dot(bumpmat[%d].xz, duv%d), dot(bumpmat[%d].yw, duv%d))", q, i, i, i, i)));
++            if (mode == 7) s += F("t%d *= bumplum[%d].x * t%u.r + bumplum[%d].y;\n", i, i, in, i);
++            return s;
++        case 9: return dp(i, i, dm, in) + put(sample2(F("vec2(dp%d, dp%d)", i - 1, i)));
++        case 0xA:
++        case 0x11: return dp(i, i, dm, in) + put("vec4(0.0)");
++        case 0xB:  // reflect diffuse at stage 2: stage 3's product early for the normal
++            s = dp(i, i, dm, in) + dp(i, i + 1, (k.dot_mapping >> 8) & 0xF, (k.input_texture >> 20) & 0xF);
++            return s + put(sample3(F("vec3(dp%d, dp%d, dp%dn)", i - 1, i, i)));
++        case 0xC: {  // reflect specular at stage 3: eye from the three w
++            s = dp(i, i, dm, in);
++            s += F("vec3 nrm%d = vec3(dp%d, dp%d, dp%d), eye%d = vec3(tc%d.w, tc%d.w, tc%d.w);\n", i, i - 2, i - 1, i, i,
++                   i - 2, i - 1, i);
++            s += F("vec3 refl%d = 2.0 * nrm%d * dot(nrm%d, eye%d) / dot(nrm%d, nrm%d) - eye%d;\n", i, i, i, i, i, i, i);
++            return s + put(sample3(F("refl%d", i)));
++        }
++        case 0xD:
++        case 0xE: return dp(i, i, dm, in) + put(sample3(F("vec3(dp%d, dp%d, dp%d)", i - 2, i - 1, i)));
++        case 0xF: return put(sample2(F("t%u.ar", in)));
++        case 0x10: return put(sample2(F("t%u.gb", in)));
++        default: return put("vec4(0.0)");
++    }
++}
++
++// fixed function texture stage arguments, D3DTA
++std::string FfArg(uint32_t a, int stage, bool alpha) {
++    std::string v;
++    switch (a & 0xF) {
++        case 0: v = "v0"; break;
++        case 1: v = "cur"; break;
++        case 2: v = F("t%d", stage); break;
++        case 3: v = "tfactor"; break;
++        case 4: v = "v1"; break;
++        case 5: v = "tmp"; break;
++        default: v = "cur"; break;
++    }
++    if (a & 0x20) v = "(" + v + ").aaaa";
++    if (a & 0x10) v = "(1.0 - " + v + ")";
++    return "(" + v + ")" + (alpha ? ".a" : ".rgb");
++}
++
++// arg1's alpha, as the modulate alpha ops read it: the argument after its invert, before the channel select
++std::string FfArg1Alpha(uint32_t a, int stage) {
++    std::string v;
++    switch (a & 0xF) {
++        case 0: v = "v0"; break;
++        case 1: v = "cur"; break;
++        case 2: v = F("t%d", stage); break;
++        case 3: v = "tfactor"; break;
++        case 4: v = "v1"; break;
++        case 5: v = "tmp"; break;
++        default: v = "cur"; break;
++    }
++    if (a & 0x10) v = "(1.0 - " + v + ")";
++    return "(" + v + ").a";
++}
++
++// D3DTOP
++std::string FfOp(uint32_t op, const std::string& a1, const std::string& a2, const std::string& a0, const std::string& a1a,
++                 int stage, bool alpha) {
++    switch (op) {
++        case 2: return a1;
++        case 3: return a2;
++        case 4: return a1 + " * " + a2;
++        case 5: return a1 + " * " + a2 + " * 2.0";
++        case 6: return a1 + " * " + a2 + " * 4.0";
++        case 7: return a1 + " + " + a2;
++        case 8: return a1 + " + " + a2 + " - 0.5";
++        case 9: return "(" + a1 + " + " + a2 + " - 0.5) * 2.0";
++        case 10: return a1 + " - " + a2;
++        case 11: return a1 + " + " + a2 + " * (1.0 - " + a1 + ")";
++        case 12: return "mix(" + a2 + ", " + a1 + ", v0.a)";
++        case 13: return "mix(" + a2 + ", " + a1 + ", cur.a)";
++        case 14: return F("mix(%s, %s, t%d.a)", a2.c_str(), a1.c_str(), stage);
++        case 15: return "mix(" + a2 + ", " + a1 + ", tfactor.a)";
++        case 16: return F("%s + %s * (1.0 - t%d.a)", a1.c_str(), a2.c_str(), stage);
++        case 18: return alpha ? a1 : a1 + " + " + a2 + " * " + a1a;
++        case 19: return alpha ? a1 : a1 + " * " + a2 + " + " + a1a;
++        case 20: return alpha ? a1 : a1 + " + " + a2 + " * (1.0 - " + a1a + ")";
++        case 21: return alpha ? a1 : "(1.0 - " + a1 + ") * " + a2 + " + " + a1a;
++        case 22:
++            return F("clamp(dot((%s - 0.5) * 2.0, (%s - 0.5) * 2.0), 0.0, 1.0)",
++                     alpha ? ("vec3(" + a1 + ", 0.0, 0.0)").c_str() : a1.c_str(),
++                     alpha ? ("vec3(" + a2 + ", 0.0, 0.0)").c_str() : a2.c_str());
++        case 23: return a0 + " + " + a1 + " * " + a2;
++        case 24: return "mix(" + a2 + ", " + a1 + ", " + a0 + ")";
++        default: return alpha ? "cur.a" : "cur.rgb";
++    }
++}
++
++std::string Replace(std::string s, const char* at, const char* with) {
++    size_t p = s.find(at);
++    if (p != std::string::npos) s.replace(p, std::strlen(at), with);
++    return s;
++}
++
++}  // namespace
++
++std::string GlslVertex(const State& s, const GlslDraw& d) {
++    std::string body = kCommonBlocks;
++    body += kVsHelpers;
++    body += VsInputs(d.regs);
++    body += kVsOut;
++    if (d.quad) body += kVsOutQuad;
++    body += "void main() {\n";
++    body += kVsPrologue;
++
++    auto v = [&](int r, const char* def) { return (d.regs >> r) & 1 ? InputAttr(r) : std::string(def); };
++    bool lit = d.program ? false : (!d.pretransformed && (d.fixed.light & 1));
++
++    if (d.program) {
++        const std::vector<uint32_t>& prog = s.vs->program;
++        for (size_t n = 0; n + 4 <= prog.size(); n += 4) {
++            Tok k{&prog[n]};
++            uint32_t mac = k.f(1, 21, 4), ilu = k.f(1, 25, 3);
++            if (mac || ilu) {
++                std::string a = Src(k, 0, d.regs), b = Src(k, 1, d.regs), c = Src(k, 2, d.regs);
++                body += "    {\n";
++                if (mac) body += "        vec4 mr = " + MacExpr(mac, a, b, c) + ";\n";
++                if (ilu) body += "        vec4 ir = " + IluExpr(ilu, c) + ";\n";
++                uint32_t r = k.f(3, 20, 4), omask = k.f(3, 12, 4);
++                if (mac == 13) {
++                    body += "        a0 = mac_arl(mr.x);\n";
++                } else if (mac) {
++                    uint32_t m = k.f(3, 24, 4);
++                    if (ilu && r == 1) m = 0;
++                    if (m && r <= 12) body += F("        %s.%s = mr.%s;\n", RegDest(r).c_str(), kMask[m], kMask[m]);
++                }
++                if (ilu) {
++                    uint32_t m = k.f(3, 16, 4), ir = mac ? 1 : r;
++                    if (m && ir <= 12) body += F("        %s.%s = ir.%s;\n", RegDest(ir).c_str(), kMask[m], kMask[m]);
++                }
++                bool use_ilu = k.f(3, 2, 1) == 1;
++                if (omask && k.f(3, 11, 1) && ((use_ilu && ilu) || (!use_ilu && mac && mac != 13))) {
++                    uint32_t o = k.f(3, 3, 8) & 0xF;
++                    const char* src = use_ilu ? "ir" : "mr";
++                    if (kOut[o][0]) {
++                        const char* msk = o == 5 ? kLanes[std::popcount(omask)] : kMask[omask];
++                        body += F("        %s.%s = %s.%s;\n", kOut[o], msk, src, msk);
++                    }
++                }
++                body += "    }\n";
++            }
++            if (k.f(3, 0, 1)) break;  // last instruction
++        }
++    } else if (d.pretransformed) {
++        body += "    vec4 rhw = " + v(0, "vec4(0.0, 0.0, 0.0, 1.0)") + ";\n";
++        body += "    float w = rhw.w == 0.0 ? 1.0 : 1.0 / rhw.w;\n";
++        body += "    oPos = vec4(rhw.xy, rhw.z, w);\n";
++    } else {
++        body += "    vec4 ip = vec4(" + v(0, "vec4(0.0, 0.0, 0.0, 1.0)") + ".xyz, 1.0);\n";
++        body += "    vec4 cp = ip * wvp;\n";
++        body += "    vec3 vp = (ip * wv).xyz;\n";
++        body += "    vec3 vn = (vec4(" + v(2, "vec4(0.0, 0.0, 0.0, 0.0)") + ".xyz, 0.0) * wvn).xyz;\n";
++        if (d.fixed.light & 8)
++            body += "    vn = dot(vn, vn) > 0.0 ? normalize(vn) : vn;\n";
++    }
++
++    if (lit) {
++        const FixedKey& f = d.fixed;
++        // D3DMCS: 1 the vertex diffuse, 2 its specular, else the material
++        auto src = [&](int field, const char* mat) {
++            uint32_t m = (f.light >> (8 + field * 2)) & 3;
++            if (m == 1 && ((d.regs >> 3) & 1)) return InputAttr(3);
++            if (m == 2 && ((d.regs >> 4) & 1)) return InputAttr(4);
++            return std::string(mat);
++        };
++        body += "    vec4 md = " + src(0, "mat[0]") + ", ms = " + src(1, "mat[2]") + ", ma = " + src(2, "mat[1]") +
++                ", me = " + src(3, "mat[3]") + ";\n";
++        body += "    vec3 la = vec3(0.0), ld = vec3(0.0), ls = vec3(0.0);\n";
++        body += (f.light & 4) ? "    vec3 eye = -normalize(vp);\n" : "    vec3 eye = vec3(0.0, 0.0, 1.0);\n";
++        for (int n = 0; n < 8; n++) {
++            uint32_t type = (f.types >> (n * 2)) & 3;  // D3DLIGHTTYPE: 1 point, 2 spot, 3 directional
++            if (!type) continue;
++            int b = n * 7;
++            body += "    {\n        vec3 l;\n        float att = 1.0;\n";
++            if (type == 3) {
++                body += F("        l = -normalize(lt[%d].xyz);\n", b + 4);
++            } else {
++                body += F("        vec3 dl = lt[%d].xyz - vp;\n        float dist = length(dl);\n        l = dl / max(dist, 1e-6);\n",
++                          b + 3);
++                body += F("        att = dist > lt[%d].w ? 0.0 : 1.0 / max(lt[%d].x + lt[%d].y * dist + lt[%d].z * dist * dist, 1e-6);\n",
++                          b + 3, b + 5, b + 5, b + 5);
++                if (type == 2) {
++                    body += F("        float rho = dot(-l, normalize(lt[%d].xyz));\n", b + 4);
++                    body += F("        att *= rho > lt[%d].x ? 1.0 : rho <= lt[%d].y ? 0.0 : pow(clamp((rho - lt[%d].y) / (lt[%d].x - lt[%d].y), 0.0, 1.0), lt[%d].w);\n",
++                              b + 6, b + 6, b + 6, b + 6, b + 6, b + 4);
++                }
++            }
++            body += F("        la += att * lt[%d].rgb;\n", b + 2);
++            body += "        float nl = dot(vn, l);\n";
++            body += F("        ld += att * lt[%d].rgb * max(nl, 0.0);\n", b);
++            if (f.light & 2)
++                body += F("        if (nl > 0.0) ls += att * lt[%d].rgb * pow(max(dot(vn, normalize(l + eye)), 0.0), mat[4].x);\n",
++                          b + 1);
++            body += "    }\n";
++        }
++        body += "    oD0 = vec4(me.rgb + ma.rgb * (amb.rgb + la) + md.rgb * ld, md.a);\n";
++        body += (f.light & 2) ? "    oD1 = vec4(ms.rgb * ls, ms.a);\n" : "    oD1 = vec4(0.0);\n";
++    } else if (!d.program) {
++        body += "    oD0 = " + v(3, "vec4(1.0, 1.0, 1.0, 1.0)") + ";\n";
++        body += "    oD1 = " + v(4, "vec4(0.0)") + ";\n";
++    }
++    if (!d.program) {
++        body += "    oB0 = oD0;\n    oB1 = oD1;\n";
++        for (int t = 0; t < 4; t++) {
++            uint32_t u = d.fixed.tex[t], set = u & 3, gen = (u >> 4) & 7, count = (u >> 8) & 7, size = (u >> 12) & 7;
++            std::string in = v(9 + int(set), "vec4(0.0, 0.0, 0.0, 1.0)");
++            if (d.pretransformed || (!gen && !count)) {
++                body += F("    oT%d = %s;\n", t, in.c_str());
++                continue;
++            }
++            // generated coordinates are view space; a transform takes the set with 1 after its last element
++            std::string c = gen == 1   ? "vec4(vn, 1.0)"
++                            : gen == 2 ? "vec4(vp, 1.0)"
++                            : gen == 3 ? "vec4(reflect(normalize(vp), vn), 1.0)"
++                            : size == 1 ? F("vec4(%s.x, 1.0, 0.0, 0.0)", in.c_str())
++                            : size == 2 ? F("vec4(%s.xy, 1.0, 0.0)", in.c_str())
++                            : size == 3 ? F("vec4(%s.xyz, 1.0)", in.c_str())
++                                        : in;
++            if (!count) {
++                body += F("    oT%d = %s;\n", t, c.c_str());
++                continue;
++            }
++            body += F("    {\n        vec4 tc = %s * tm[%d];\n", c.c_str(), t);
++            if (u & 0x800)
++                body += F("        oT%d = vec4(tc.xy, tc.z, tc[%u]);\n", t, std::min<uint32_t>(count, 4) - 1);
++            else body += F("        oT%d = vec4(tc.xy, %s, 1.0);\n", t, count >= 3 ? "tc.z" : "0.0");
++            body += "    }\n";
++        }
++        body += "    oFog = " + v(5, "vec4(0.0)") + ";\n";
++    }
++
++    if (d.program || d.pretransformed) {
++        std::string epi = kVsEpilogue;
++        // a program writes z in depth buffer units, a pretransformed vertex already carries 0..1
++        epi = Replace(epi, "[zscale]", d.program ? "    p.z = p.z * surf.z;\n" : "");
++        epi = Replace(epi, "[e0]", d.quad ? "    vE.xy = p.xy;\n" : "");
++        epi = Replace(epi, "[e1]", d.quad ? "    vE.zw = p.xy;\n" : "");
++        body += epi;
++    } else {
++        // the fixed function path already has clip space; its far edges come from the screen position
++        body += R"(
++    vec2 sp = (vec2(cp.x, -cp.y) / cp.w + 1.0) * 0.5 * surf.xy;
++    float pz = cp.z / cp.w;
++)";
++        if (d.quad) body += "    vE.xy = sp;\n";
++        body += R"(
++    if (surf.w == 0.0 && abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
++    if (surf.w == 0.0 && abs(sp.y - (surf.y - 0.5)) < 1e-3) cp.y = -cp.w;
++)";
++        if (d.quad) body += "    vE.zw = (vec2(cp.x, -cp.y) / cp.w + 1.0) * 0.5 * surf.xy;\n";
++        body += R"(
++    gl_Position = vec4(cp.x, cp.y, (2.0 * pz - 1.0) * cp.w, cp.w);
++    vD0 = clamp(oD0, 0.0, 1.0);
++    vD1 = clamp(oD1, 0.0, 1.0);
++    vB0 = vD0;
++    vB1 = vD1;
++    vT0 = oT0;
++    vT1 = oT1;
++    vT2 = oT2;
++    vT3 = oT3;
++    vFog = fogfactor(abs(cp.z));
++}
++)";
++    }
++    return body;
++}
++
++std::string GlslFragment(const State& s, const PixelKey& k) {
++    (void)s;
++    std::string body = kCommonBlocks;
++    body += kPsHelpers;
++    if (k.quad) body += kPsUnstretch;
++    for (int i = 0; i < 4; i++) {
++        const TexInfo& t = k.tex[i];
++        const char* type = t.kind == kTex3D ? "sampler3D" : t.kind == kTexCube ? "samplerCube" : "sampler2D";
++        body += F("uniform %s tex%d;\n", type, i);
++    }
++    body += R"(
++in vec4 vD0;
++in vec4 vD1;
++in vec4 vB0;
++in vec4 vB1;
++in vec4 vT0;
++in vec4 vT1;
++in vec4 vT2;
++in vec4 vT3;
++in float vFog;
++)";
++    if (k.quad) body += "in vec4 vE;\n";
++    body += "layout(location = 0) out vec4 oColor;\n";
++    body += "void main() {\n";
++    body += "    vec4 tc0 = vT0, tc1 = vT1, tc2 = vT2, tc3 = vT3;\n";
++    body += "    float dp0 = 0.0, dp1 = 0.0, dp2 = 0.0, dp3 = 0.0;\n";
++    body += "    float dp0n = 0.0, dp1n = 0.0, dp2n = 0.0, dp3n = 0.0;\n";
++    if (k.quad) body += "    tc0 = unstretch(tc0, vE);\n    tc1 = unstretch(tc1, vE);\n"
++                        "    tc2 = unstretch(tc2, vE);\n    tc3 = unstretch(tc3, vE);\n";
++    body += k.two_sided ? "    vec4 v0 = gl_FrontFacing ? vD0 : vB0, v1 = gl_FrontFacing ? vD1 : vB1;\n"
++                        : "    vec4 v0 = vD0, v1 = vD1;\n";
++    body += "    if (misc.w == 0.0) v1 = vec4(0.0, 0.0, 0.0, 1.0);\n";
++    body += "    vec4 fogin = vec4(fogcolor.rgb, clamp(vFog, 0.0, 1.0));\n";
++
++    std::string code;
++    if (k.programmable) {
++        for (int i = 0; i < 4; i++) {
++            code += TexFetch(k, i);
++        }
++        for (int i = 0; i < 4; i++) {
++            uint32_t m = (k.tex_modes >> (i * 5)) & 0x1F;
++            bool fetch = m && m != 4 && m != 5 && m != 0xA && m != 0x11;
++            if (fetch && ((k.alphakill >> i) & 1)) code += F("if (t%d.a == 0.0) discard;\n", i);
++        }
++        uint32_t mode0 = k.tex_modes & 0x1F;
++        code += F("vec4 r0 = vec4(0.0, 0.0, 0.0, %s), r1 = vec4(0.0);\n", mode0 ? "t0.a" : "1.0");
++        Ps ps{k};
++        uint32_t n = std::min<uint32_t>(k.count & 0xFF, 8);
++        for (uint32_t st = 0; st < n; st++) {
++            ps.stage = int(st);
++            ps.code += "{\n";
++            std::string wc = ps.Stage(k.rgb_in[st], k.rgb_out[st], false);
++            std::string wa = ps.Stage(k.a_in[st], k.a_out[st], true);
++            ps.code += wc + wa + "}\n";
++        }
++        code += ps.code;
++        if (k.final_abcd || k.final_efg) {
++            ps.stage = 8;
++            uint32_t fl = k.final_efg & 0xFF;
++            ps.clamp_sum = fl & 0x80;
++            ps.inv_v1 = fl & 0x40;
++            ps.inv_r0 = fl & 0x20;
++            ps.e = ps.Input(ParseIn(k.final_efg >> 24), false);
++            ps.f = ps.Input(ParseIn((k.final_efg >> 16) & 0xFF), false);
++            std::string A = ps.Input(ParseIn(k.final_abcd >> 24), false), B = ps.Input(ParseIn((k.final_abcd >> 16) & 0xFF), false),
++                        C = ps.Input(ParseIn((k.final_abcd >> 8) & 0xFF), false), D = ps.Input(ParseIn(k.final_abcd & 0xFF), false),
++                        G = ps.Input(ParseIn((k.final_efg >> 8) & 0xFF), true);
++            code += "vec4 outc;\n";
++            code += "outc.rgb = " + D + " + mix(" + C + ", " + B + ", " + A + ");\n";
++            code += "outc.a = " + G + ";\n";
++        } else {
++            code += "vec4 outc = vec4(mix(fogin.rgb, r0.rgb, fogin.a), r0.a);\n";
++        }
++    } else {
++        code += "vec4 cur = v0, tmp = vec4(0.0);\n";
++        for (int i = 0; i < 4; i++) {
++            const uint32_t* f = k.ff[i];
++            if (f[0] <= 1) break;
++            const TexInfo& t = k.tex[i];
++            std::string uv = TexUv(t, i, (k.proj >> i) & 1 ? F("tc%d.xy / tc%d.w", i, i) : F("tc%d.xy", i));
++            if (t.shadow)
++                code += F("vec4 t%d = shadow(tex%d, %s, tc%d.z / tc%d.w, %d);\n", i, i,
++                          TexUv(t, i, F("tc%d.xy / tc%d.w", i, i)).c_str(), i, i, t.shadow);
++            else if (t.kind == kTex2D) code += F("vec4 t%d = texture(tex%d, %s);\n", i, i, uv.c_str());
++            else if (t.kind) code += F("vec4 t%d = texture(tex%d, tc%d.xyz);\n", i, i, i);
++            else code += F("vec4 t%d = vec4(1.0, 1.0, 1.0, 1.0);\n", i);
++            if ((k.alphakill >> i) & 1) code += F("if (t%d.a == 0.0) discard;\n", i);
++            const char* dst = f[8] == 5 ? "tmp" : "cur";
++            std::string rgb = FfOp(f[0], FfArg(f[1], i, false), FfArg(f[2], i, false), FfArg(f[3], i, false),
++                                   FfArg1Alpha(f[1], i), i, false);
++            std::string a = f[4] <= 1 ? std::string("cur.a")
++                                      : FfOp(f[4], FfArg(f[5], i, true), FfArg(f[6], i, true), FfArg(f[7], i, true),
++                                             FfArg1Alpha(f[5], i), i, true);
++            code += F("{ vec3 c3 = vec3(clamp(%s, 0.0, 1.0)); float c1 = clamp(%s, 0.0, 1.0); %s = vec4(c3, c1); }\n",
++                      rgb.c_str(), a.c_str(), dst);
++        }
++        code += "cur.rgb = clamp(cur.rgb + v1.rgb, 0.0, 1.0);\n";
++        code += "vec4 outc = vec4(mix(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
++    }
++    if (k.alphatest) code += "alphatest(outc.a);\n";
++    code += "outc.rgb = clamp(outc.rgb, 0.0, 1.0);\n";
++    code += "oColor = outc;\n";
++    body += code;
++    body += "}\n";
++    return body;
++}
++
++namespace {
++
++constexpr size_t kTsView = 2;
++constexpr size_t kTsProjection = 3;
++constexpr size_t kTsTexture0 = 16;
++constexpr size_t kTsWorld = 256;
++
++float Bits(uint32_t v) {
++    float f;
++    std::memcpy(&f, &v, 4);
++    return f;
++}
++
++void Color(uint32_t argb, float* o) {
++    o[0] = ((argb >> 16) & 255) / 255.0f;
++    o[1] = ((argb >> 8) & 255) / 255.0f;
++    o[2] = (argb & 255) / 255.0f;
++    o[3] = (argb >> 24) / 255.0f;
++}
++
++void MatMul(const float* x, const float* y, float* o) {
++    for (int r = 0; r < 4; r++)
++        for (int col = 0; col < 4; col++)
++            o[r * 4 + col] = x[r * 4] * y[col] + x[r * 4 + 1] * y[4 + col] + x[r * 4 + 2] * y[8 + col] +
++                             x[r * 4 + 3] * y[12 + col];
++}
++
++void Transpose(const float* m, float* o) {
++    for (int r = 0; r < 4; r++)
++        for (int col = 0; col < 4; col++) o[col * 4 + r] = m[r * 4 + col];
++}
++
++void InverseTranspose3x3(const float* wv, float* n) {
++    float det = wv[0] * (wv[5] * wv[10] - wv[6] * wv[9]) - wv[1] * (wv[4] * wv[10] - wv[6] * wv[8]) +
++                wv[2] * (wv[4] * wv[9] - wv[5] * wv[8]);
++    float id = det != 0 ? 1.0f / det : 0.0f;
++    for (int r = 0; r < 3; r++) {
++        for (int col = 0; col < 3; col++) {
++            int r1 = (r + 1) % 3;
++            int r2 = (r + 2) % 3;
++            int c1 = (col + 1) % 3;
++            int c2 = (col + 2) % 3;
++            n[r * 4 + col] = (wv[r1 * 4 + c1] * wv[r2 * 4 + c2] - wv[r1 * 4 + c2] * wv[r2 * 4 + c1]) * id;
++        }
++    }
++}
++
++constexpr int kLightFloats = 26;
++constexpr int kLightDiffuse = 1;
++constexpr int kLightSpecular = 5;
++constexpr int kLightAmbient = 9;
++constexpr int kLightPosition = 13;
++constexpr int kLightDirection = 16;
++constexpr int kLightRange = 19;
++constexpr int kLightFalloff = 20;
++constexpr int kLightAttenuation0 = 21;
++constexpr int kLightAttenuation1 = 22;
++constexpr int kLightAttenuation2 = 23;
++constexpr int kLightTheta = 24;
++constexpr int kLightPhi = 25;
++
++void LightToView(const std::array<uint32_t, kLightFloats>& l, const float* vm, float (&o)[7][4]) {
++    float f[kLightFloats];
++    std::memcpy(f, l.data(), sizeof(f));
++    for (int j = 0; j < 4; j++) {
++        o[0][j] = f[kLightDiffuse + j];
++        o[1][j] = f[kLightSpecular + j];
++        o[2][j] = f[kLightAmbient + j];
++    }
++    const float* pos = f + kLightPosition;
++    const float* dir = f + kLightDirection;
++    for (int j = 0; j < 3; j++) {
++        o[3][j] = pos[0] * vm[j] + pos[1] * vm[4 + j] + pos[2] * vm[8 + j] + vm[12 + j];
++        o[4][j] = dir[0] * vm[j] + dir[1] * vm[4 + j] + dir[2] * vm[8 + j];
++    }
++    o[3][3] = f[kLightRange];
++    o[4][3] = f[kLightFalloff];
++    o[5][0] = f[kLightAttenuation0];
++    o[5][1] = f[kLightAttenuation1];
++    o[5][2] = f[kLightAttenuation2];
++    o[6][0] = std::cos(f[kLightTheta] * 0.5f);
++    o[6][1] = std::cos(f[kLightPhi] * 0.5f);
++}
++
++constexpr float kAlphaTestAlways = 7.0f;
++constexpr uint32_t kFogTableNone = 0;
++constexpr float kFogTableLinear = 3.0f;
++
++// D3DCMP index the state stores, as Cmp() in the backends reads it
++uint32_t CmpIndex(uint32_t v) {
++    switch (v) {
++        case 1: return 0;  // never
++        case 2: return 1;  // less
++        case 3: return 2;  // equal
++        case 4: return 3;  // lequal
++        case 5: return 4;  // greater
++        case 6: return 5;  // notequal
++        case 7: return 6;  // gequal
++        case 8: return 7;  // always
++        default: return 3;
++    }
++}
++
++}  // namespace
++
++void FillGlslConstants(const State& s, const Assembled& a, const GlslDraw& d, const PixelKey& k,
++                       const GlslStage stages[4], uint32_t target_w, uint32_t target_h, DrawConstants& c) {
++    c = DrawConstants{};
++    c.surf[0] = float(target_w);
++    c.surf[1] = float(target_h);
++    c.surf[2] = 1.0f / s.zscale;
++    c.surf[3] = d.points ? 1.0f : 0.0f;
++    Color(s.rs[kRsFogColor], c.fog_color);
++    c.misc[0] = float(s.simple[kMAlphaRef >> 2] & 0xFF);
++    c.misc[1] = s.simple[kMAlphaTestEnable >> 2] ? float(CmpIndex(s.simple[kMAlphaFunc >> 2])) : kAlphaTestAlways;
++    c.misc[2] = float(CmpIndex(s.rs[kRsShadowFunc]));
++    c.misc[3] = s.rs[kRsSpecularEnable] ? 1.0f : 0.0f;
++
++    // fog: a program with no fog table fogs by distance at its own rate
++    if (s.rs[kRsFogEnable]) {
++        if (d.program && s.rs[kRsFogTableMode] == kFogTableNone) {
++            c.fog[0] = 1.0f;
++            c.fog[1] = 0.0f;
++            c.fog[2] = 0.0f;
++            c.fog[3] = kFogTableLinear;
++        } else {
++            c.fog[0] = Bits(s.rs[kRsFogStart]);
++            c.fog[1] = Bits(s.rs[kRsFogEnd]);
++            c.fog[2] = Bits(s.rs[kRsFogDensity]);
++            c.fog[3] = float(s.rs[kRsFogTableMode]);
++        }
++    }
++
++    for (int i = 0; i < 8; i++) {
++        Color(s.simple[(kMPsConstant0 + i * 4) >> 2], c.pc[i * 2]);
++        Color(s.simple[(kMPsConstant1 + i * 4) >> 2], c.pc[i * 2 + 1]);
++    }
++    Color(s.simple[kMPsFinalConstant0 >> 2], c.pc[16]);
++    Color(s.simple[kMPsFinalConstant1 >> 2], c.pc[17]);
++    Color(s.rs[kRsTextureFactor], c.tfactor);
++
++    for (int i = 0; i < 4; i++) {
++        c.texsize[i][0] = float(stages[i].width);
++        c.texsize[i][1] = float(stages[i].height);
++        if (stages[i].info.flags & kTexTarget) {
++            c.rtshift[i] = -0.5f;
++        }
++        const auto& t = s.tss[size_t(i)];
++        c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
++        c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
++        c.bump[i][2] = Bits(t[kTssBumpEnvMat10]);
++        c.bump[i][3] = Bits(t[kTssBumpEnvMat11]);
++        c.bumpl[i][0] = Bits(t[kTssBumpEnvLScale]);
++        c.bumpl[i][1] = Bits(t[kTssBumpEnvLOffset]);
++    }
++
++    if (!d.program && !d.pretransformed) {
++        // fixed function: world, view, projection, then the viewport
++        uint32_t gw = target_w ? target_w : 1, gh = target_h ? target_h : 1;
++        float wv[16], wvp[16];
++        MatMul(s.transforms[kTsWorld].data(), s.transforms[kTsView].data(), wv);
++        MatMul(wv, s.transforms[kTsProjection].data(), wvp);
++        const auto& v = s.viewport;
++        float sx = float(v.w) / float(gw);
++        float sy = float(v.h) / float(gh);
++        float ox = (2.0f * v.x + v.w) / float(gw) - 1.0f;
++        float oy = 1.0f - (2.0f * v.y + v.h) / float(gh);
++        float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
++        float full[16];
++        MatMul(wvp, vpm, full);
++        Transpose(full, c.wvp);
++        Transpose(wv, c.wv);
++        float n[16] = {};
++        InverseTranspose3x3(wv, n);
++        Transpose(n, c.wvn);
++        for (int t = 0; t < 4; t++) Transpose(s.transforms[kTsTexture0 + size_t(t)].data(), c.tm[t]);
++
++        std::memcpy(c.mat, s.material.data(), sizeof(float) * 16);
++        c.mat[4][0] = s.material[16];
++        Color(s.rs[kRsAmbient], c.amb);
++        for (int i = 0; i < 8; i++) {
++            if (!((d.fixed.types >> (i * 2)) & 3)) continue;
++            LightToView(s.lights[size_t(i)], s.transforms[kTsView].data(), c.lt[i]);
++        }
++    }
++    (void)a;
++    (void)k;
++}
++
++uint64_t GlslProgramKey(const State& s, const Assembled& a, const GlslDraw& d, uint64_t pixel_key) {
++    uint64_t seed = d.program ? s.vs->hash ^ a.regs : Hash(&s.vs_handle, 4, a.regs | 0x10000);
++    uint64_t vkey = Hash(&a.decode, 8, seed);
++    if (!d.program && d.pretransformed) vkey ^= 0x5A5A;
++    if (d.quad) vkey ^= 0xC3C30000;
++    if (!d.program) vkey = Hash(&d.fixed, sizeof(d.fixed), vkey);
++    return Hash(&vkey, 8, pixel_key ^ 0x9E3779B97F4A7C15ull);
++}
++
++}  // namespace gpu
+diff --git a/runtime/gpu/glsl_shaders.h b/runtime/gpu/glsl_shaders.h
+new file mode 100644
+index 0000000..1e52445
+--- /dev/null
++++ b/runtime/gpu/glsl_shaders.h
+@@ -0,0 +1,41 @@
++#pragma once
++#include <cstdint>
++#include <string>
++
++#include "gpu/shaders.h"
++#include "gpu/state.h"
++#include "gpu/vertex.h"
++
++// GLSL for the title's shaders and its fixed function state, the GL counterpart of shaders.h. The text is
++// #version independent: the backend prepends its own prologue (330 core on desktop, 300 es with highp
++// precision on GLES) and both stages read their constants from the same std140 blocks DrawConstants fills.
++namespace gpu {
++
++// what a GL program is built from besides the draw state
++struct GlslDraw {
++    uint16_t regs = 0;            // input registers the draw supplies, bit per v register
++    bool program = false;         // a vertex program, not the fixed function pipeline
++    bool pretransformed = false;  // FVF XYZRHW
++    bool points = false;          // a point draw, which keeps its drawn position
++    bool quad = false;            // a screen quad, whose far edges were pulled out
++    FixedKey fixed;
++};
++
++// one stage as the shader sees it: kind, rect/shadow/target flags and the level 0 extent
++struct GlslStage {
++    TexInfo info;
++    uint32_t width = 0;
++    uint32_t height = 0;
++};
++
++std::string GlslVertex(const State& s, const GlslDraw& d);
++std::string GlslFragment(const State& s, const PixelKey& k);
++
++// DrawConstants for the draw, as both stages read them
++void FillGlslConstants(const State& s, const Assembled& a, const GlslDraw& d, const PixelKey& k,
++                       const GlslStage stages[4], uint32_t target_w, uint32_t target_h, DrawConstants& c);
++
++// the cache key of a program pair
++uint64_t GlslProgramKey(const State& s, const Assembled& a, const GlslDraw& d, uint64_t pixel_key);
++
++}  // namespace gpu
