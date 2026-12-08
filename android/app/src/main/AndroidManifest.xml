@@ -3,9 +3,10 @@
      host runs in libmain.so. Nothing here is a custom UI layer; the game's own menus are drawn by the port. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The renderer needs GL ES 3.x. 3.0 is what this scaffold's frame asks for; the real backend (GLSL emitter, BC
-         decoding) is likely to want 3.2, and raising this is a one-line change when it does. -->
-    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <!-- The renderer is GL ES 3.2: runtime/gpu/gl_backend.cpp asks SDL for the ES profile at major 3, minor 2
+         (SDL_GL_CONTEXT_PROFILE_ES under XBE_GLES) and its GLSL emitter writes "#version 300 es". Declaring the same
+         version here keeps the store and the installer from offering the app to a device whose driver tops out at 3.0. -->
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
 
     <!-- a touchscreen and a pad are both optional: the port's own bindings page maps either -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />

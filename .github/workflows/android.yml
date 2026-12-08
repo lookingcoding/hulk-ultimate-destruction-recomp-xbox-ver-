@@ -1,11 +1,19 @@
-# The Android (arm64-v8a) build scaffold: SDL3's activity and the native library it loads.
+# The Android (arm64-v8a) build: SDL3's activity, and libmain.so — the real game host (the SDK's runtime, the port's
+# src/common and src/game, the GL ES 3.2 renderer) that org.libsdl.app.SDLActivity loads and calls SDL_main in.
 #
-# The recompiled game is not linked into this build yet, so this workflow proves the scaffold compiles, links and
-# exports the entry point SDLActivity needs, and it assembles a debug APK around it. android/README.md has the design
-# and the list of what the port still needs before the game itself runs on a device.
+# libmain.so is compiled against the image's generated headers (image_symbols.h, hook_exports.h, code_stubs.cpp), and
+# those come from config/game.toml alone: no disc is involved, because the recompiled guest is not linked into the host —
+# runtime/app/game_code.cpp dlopens it from the APK's native library folder (assets/default.xbe is not needed here). So
+# both jobs build the host recompiler xbe_recomp on the runner and hand it to the Android CMake project, which runs
+# `xbe_recomp config/game.toml <build>/generated/game --xdk sdk/xdk --host-headers src` at build time.
 #
-# Both paths were run by hand before this workflow was added: the NDK-only native build, and `gradle assembleDebug`
-# with Gradle 8.12 / AGP 8.7.3, which produced an arm64-v8a APK carrying libmain.so and libSDL3.so.
+# The port keeps its changes to the SDK (a submodule) as patches in patches/, applied below in file name order because
+# later patches share context with earlier ones (tools/Build.ps1 applies the same queue on Windows).
+#
+# The two checks that would otherwise only fail on a device: libmain.so has to carry the full 40-char kImageSha1 from
+# config/game.toml (a truncated one refuses every game it is offered), and the APK has to carry BOTH
+# lib/arm64-v8a/libmain.so and lib/arm64-v8a/libSDL3.so (libmain.so's DT_NEEDED is libSDL3.so, so an APK without it dies
+# in System.loadLibrary("main")).
 name: Android
 
 on:
@@ -13,10 +21,18 @@ on:
     paths:
       - "android/**"
       - ".github/workflows/android.yml"
+      - "config/**"
+      - "patches/**"
+      - "src/**"
+      - "sdk"
   pull_request:
     paths:
       - "android/**"
       - ".github/workflows/android.yml"
+      - "config/**"
+      - "patches/**"
+      - "src/**"
+      - "sdk"
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +42,12 @@ concurrency:
 env:
   # the build folder, outside the repository: the runner's workspace is fine and keeps the checkout clean
   HULK_ANDROID_OUT: ${{ github.workspace }}/.android-build
+  # xbe_recomp's own build tree; the executable itself lands in <tree>/compiler/xbe_recomp (XBE_COMPILER_DIR)
+  HULK_XBE_RECOMP_BUILD: ${{ github.workspace }}/.xbe-recomp
+  # the host recompiler both jobs build first, exported for the whole job so it reaches every child process:
+  # android/tools/build-native.sh reads it, and android/app/src/main/cpp/CMakeLists.txt takes it from the environment
+  # (as well as from -DHULK_XBE_RECOMP, and from find_program(xbe_recomp) on PATH) under Gradle's externalNativeBuild.
+  XBE_RECOMP: ${{ github.workspace }}/.xbe-recomp/compiler/xbe_recomp
 
 jobs:
   native:
@@ -33,6 +55,47 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The patches are what make the SDK's runtime build on anything but Win32 (and what adds the GL ES 3.2 backend and
+      # the dlopen'd game code), so they go on before anything is configured.
+      - name: Apply the SDK patches
+        run: |
+          shopt -s nullglob
+          for patch in "$PWD"/patches/*.patch; do
+            if git -C sdk apply --ignore-whitespace --reverse --check "$patch" 2>/dev/null; then
+              echo "already applied: $patch"
+            else
+              git -C sdk apply --ignore-whitespace "$patch"
+            fi
+          done
+          git -C sdk status --short | head -50
+
+      # The SDK's XbeRecomp.cmake pulls SDL3, Zydis and toml++ in with FetchContent at configure time, so a bare runner
+      # needs the development headers SDL3's own configure looks for. Only xbe_recomp is built, so nothing here needs a
+      # window, audio device or GPU.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build cmake git \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+
+      # The host recompiler is an x86-64 tool on the runner; only the headers it writes are for Android. Building just
+      # the one target keeps this to the compiler plus its dependencies (no desktop game, no windowing, no GPU code).
+      - name: Build the host recompiler (xbe_recomp)
+        run: |
+          set -eu
+          cmake -S . -B "$HULK_XBE_RECOMP_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$HULK_XBE_RECOMP_BUILD" --parallel "$(nproc)" --target xbe_recomp
+          # the workflow's XBE_RECOMP is where XBE_COMPILER_DIR puts it: fail here, not inside the Android build
+          test -x "$XBE_RECOMP"
+          test -f "$HULK_XBE_RECOMP_BUILD/sdk_dir.txt"
+          "$XBE_RECOMP" 2>&1 | head -5 || true
+          echo "xbe_recomp: $XBE_RECOMP"
 
       # ubuntu-latest ships an NDK with the Android SDK: android/tools/build-native.sh reads ANDROID_NDK_LATEST_HOME
       # (or ANDROID_NDK_HOME, or $ANDROID_HOME/ndk/<newest>). Only a runner without one installs it here.
@@ -44,25 +107,44 @@ jobs:
             echo "No preinstalled NDK; installing ndk;27.2.12479018"
             yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
             ndk="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
-            echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           fi
+          # exported for every later step, so llvm-readelf in them and build-native.sh agree on the NDK
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
           echo "NDK: $ndk ($(grep -i revision "$ndk/source.properties" | head -1))"
 
       # The SDL3 Android archive is downloaded (pinned release asset, SHA-256 checked) and extracted to a plain prefix,
       # then the library is configured and built for arm64-v8a with the NDK toolchain file: no Gradle in this path.
+      # The workflow's XBE_RECOMP makes CMake generate the image's headers into its own build tree first.
       - name: Build libmain.so
         run: ./android/tools/build-native.sh
 
-      # SDLActivity loads libmain.so by name and calls SDL_main: a library without that export cannot start a game
-      - name: Check the exported entry point
+      # What the desktop build checks on its executables, on the Android host: the entry point SDLActivity calls, the
+      # libraries it needs at run time, the ABI, and the image SHA-1 it fingerprints the player's game files against.
+      - name: "Check libmain.so: entry point, libraries, ABI and the image SHA-1"
         run: |
           set -eu
-          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
-          readelf=$(ls "$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
           lib="$HULK_ANDROID_OUT/build/libmain.so"
+          # bash globs rather than `ls | head`: one NDK is installed, and the array keeps the path verbatim
+          readelfs=("$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          readelf=${readelfs[0]}
+          test -x "$readelf"
+
           "$readelf" --dyn-syms "$lib" | grep -E ' SDL_main$'
-          "$readelf" -d "$lib" | grep -E 'NEEDED'   # libSDL3.so, libGLESv2.so, liblog.so
+          "$readelf" -d "$lib" | grep -E 'NEEDED'   # libSDL3.so, libGLESv3.so, libEGL.so, liblog.so, libandroid.so
           "$readelf" -h "$lib" | grep -E 'Class|Machine'
+
+          # kImageSha1 is written by the Android CMakeLists.txt from this same config; a truncated value ("a1" was the
+          # bug) matches no release of the game, so the full 40 hex characters have to be in the library verbatim.
+          sha1=$(grep -E '^ *sha1 *=' config/game.toml | grep -oE '[0-9a-fA-F]{40}')
+          if [ -z "$sha1" ]; then
+            echo "config/game.toml has no 40-char sha1 to check"; exit 1
+          fi
+          echo "config/game.toml sha1: $sha1 (${#sha1} chars)"
+          strings "$lib" | grep -F "$sha1" || true
+          if ! strings "$lib" | grep -Fxq "$sha1"; then
+            echo "libmain.so does not embed the full kImageSha1 $sha1"; exit 1
+          fi
+          echo "libmain.so embeds kImageSha1 = $sha1"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -74,25 +156,20 @@ jobs:
       - name: Summarise
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          ## Android scaffold: native library
+          ## Android: native library
 
-          Built `libmain.so` for `arm64-v8a` (API 29 floor) with the NDK toolchain file and the official SDL3 3.4.16
-          Android archive, and checked that it exports `SDL_main` for `org.libsdl.app.SDLActivity`.
+          Applied `patches/*.patch` to `sdk/`, built the host recompiler `xbe_recomp` on the runner, and built
+          `libmain.so` for `arm64-v8a` (API 29 floor) with the NDK toolchain file and the official SDL3 3.4.16 Android
+          archive. `libmain.so` is the real game host: the SDK's `runtime/`, the port's `src/common` and `src/game`, and
+          the GL ES 3.2 renderer (`runtime/gpu/gl_backend.cpp` with `XBE_GLES`), compiled against the image's headers
+          generated from `config/game.toml` by `xbe_recomp`.
 
-          The recompiled game is **not** in this library yet. Blocking work, in the order the port needs it (the details
-          and file references are in `android/README.md`):
+          Checked on the built library: it exports `SDL_main`, needs `libSDL3.so`/`libGLESv3.so`/`libEGL.so`, is
+          AArch64, and embeds the full 40-char `kImageSha1` from `config/game.toml`.
 
-          1. The SDK's renderer is desktop OpenGL 3.3 (`runtime/gpu/gl_backend.cpp`) and is an approximation renderer
-             that never reads the title's shaders: Android needs a GL ES 3.x path **and** a GLSL emitter beside the HLSL
-             one (`runtime/gpu/shaders.cpp`).
-          2. The Xbox's DXT textures go up as `GL_COMPRESSED_RGBA_S3TC_DXT*_EXT`, which mobile GPUs do not expose: a CPU
-             BC1/2/3 -> RGBA8 decoder in `runtime/gpu/texture.cpp` comes first.
-          3. The render thread has no GL context on its worker (`CreateThreadedBackend()`/`runtime/gpu/render_thread.cpp`
-             never calls `SDL_GL_MakeCurrent`): fatal on Android.
-          4. The image's code library has to ship as a `.so` in `lib/arm64-v8a` and load through the existing `dlopen`
-             path; on-device compilation is dead under API 29+.
-          5. Audio through SDL's device (`runtime/audio/sdl_audio.cpp`), game files and saves from external/app storage,
-             the ImGui GL ES loader, and touch input for the port's own bindings page.
+          Not in this library, and in `android/README.md` in the order the port needs it: the recompiled image built for
+          arm64 and shipped as `libHulkRecompiled.so` (dlopen'd, not linked), the player's game files, audio through
+          SDL's device, and touch input.
           EOF
 
   apk:
@@ -100,6 +177,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply the SDK patches
+        run: |
+          shopt -s nullglob
+          for patch in "$PWD"/patches/*.patch; do
+            if git -C sdk apply --ignore-whitespace --reverse --check "$patch" 2>/dev/null; then
+              echo "already applied: $patch"
+            else
+              git -C sdk apply --ignore-whitespace "$patch"
+            fi
+          done
+          git -C sdk status --short | head -50
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build cmake git \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+
+      # Same recompiler as the native job, for the same reason: AGP's CMake configure has to be able to generate
+      # image_symbols.h, hook_exports.h and code_stubs.cpp. XBE_RECOMP is workflow-wide env; the folder also goes on
+      # PATH, which covers the find_program(xbe_recomp) route as well.
+      - name: Build the host recompiler (xbe_recomp)
+        run: |
+          set -eu
+          cmake -S . -B "$HULK_XBE_RECOMP_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$HULK_XBE_RECOMP_BUILD" --parallel "$(nproc)" --target xbe_recomp
+          test -x "$XBE_RECOMP"
+          echo "$HULK_XBE_RECOMP_BUILD/compiler" >> "$GITHUB_PATH"
+          echo "xbe_recomp: $XBE_RECOMP"
 
       - uses: actions/setup-java@v4
         with:
@@ -111,8 +223,65 @@ jobs:
         with:
           gradle-version: "8.12"
 
+      # AGP drives the same android/app/src/main/cpp/CMakeLists.txt, so it generates the image headers through the
+      # workflow's XBE_RECOMP; ImGui and toml++ are fetched by CMake into the module's .cxx tree.
       - name: Assemble the debug APK
         run: gradle -p android assembleDebug --stacktrace
+
+      # The APK is what reaches a device, so the library pair, the fingerprint and the GL ES floor are checked in it —
+      # not in the build tree libmain.so the native job already looked at.
+      - name: "Check the APK: both libraries, the image SHA-1, the ABI and the GL ES 3.2 requirement"
+        run: |
+          set -eu
+          # bash globs rather than `ls | head`: the glob keeps the path verbatim, even under a workspace with spaces
+          apks=(android/app/build/outputs/apk/debug/*.apk)
+          apk=${apks[0]}
+          test -f "$apk"
+          echo "APK: $apk"
+          entries=$(unzip -Z1 "$apk")
+          printf '%s\n' "$entries" | grep -E '^lib/arm64-v8a/'
+          for lib in libmain.so libSDL3.so; do
+            if ! printf '%s\n' "$entries" | grep -Fxq "lib/arm64-v8a/$lib"; then
+              echo "the APK has no lib/arm64-v8a/$lib"; exit 1
+            fi
+          done
+
+          unpack="$RUNNER_TEMP/apk-libs"
+          rm -rf "$unpack"; mkdir -p "$unpack"
+          unzip -q -o "$apk" "lib/arm64-v8a/libmain.so" "lib/arm64-v8a/libSDL3.so" -d "$unpack"
+
+          sha1=$(grep -E '^ *sha1 *=' config/game.toml | grep -oE '[0-9a-fA-F]{40}')
+          if [ -z "$sha1" ]; then
+            echo "config/game.toml has no 40-char sha1 to check"; exit 1
+          fi
+          echo "config/game.toml sha1: $sha1 (${#sha1} chars)"
+          if ! strings "$unpack/lib/arm64-v8a/libmain.so" | grep -Fxq "$sha1"; then
+            echo "the packaged libmain.so does not embed the full kImageSha1 $sha1"; exit 1
+          fi
+          echo "packaged libmain.so embeds kImageSha1 = $sha1"
+
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk/toolchains" ]; then
+            mapfile -t ndks < <(printf '%s\n' "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V)
+            ndk=${ndks[${#ndks[@]} - 1]}
+          fi
+          readelfs=("$ndk"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
+          readelf=${readelfs[0]}
+          test -x "$readelf"
+          "$readelf" -h "$unpack/lib/arm64-v8a/libmain.so" | grep -E 'Class|Machine'
+          "$readelf" --dyn-syms "$unpack/lib/arm64-v8a/libmain.so" | grep -E ' SDL_main$'
+          "$readelf" -d "$unpack/lib/arm64-v8a/libmain.so" | grep -E 'NEEDED'
+
+          # the manifest's android:glEsVersion, as the package manager reads it out of the APK
+          mapfile -t aapts < <(printf '%s\n' "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt | sort -V)
+          aapt=${aapts[${#aapts[@]} - 1]}
+          if [ ! -x "$aapt" ]; then
+            echo "no aapt in the SDK build-tools to read the manifest back"; exit 1
+          fi
+          "${aapt}" dump badging "$apk" | grep -i 'uses-gl-es'
+          if ! "${aapt}" dump badging "$apk" | grep -qi "uses-gl-es:'0x0*30002'"; then
+            echo "the APK does not declare GL ES 3.2 (0x00030002) in its manifest"; exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
