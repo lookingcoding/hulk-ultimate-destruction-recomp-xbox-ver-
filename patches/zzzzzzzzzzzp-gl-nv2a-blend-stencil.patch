@@ -1,0 +1,102 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index 48b1745..4959442 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -241,57 +241,52 @@ struct StageBinding {
+     uint32_t height = 0;
+ };
+ 
++// NV2A uses GL enum values directly (see d3d12.cpp:192-240): 0 = GL_ZERO, 1 = GL_ONE, 0x300..0x308, 0x8001..0x8004
+ GLenum BlendFactor(uint32_t v) {
+-    if (v >= 0x300) return GLenum(v);  // NV2A uses GL blend constants directly
+     switch (v) {
+-        case 1: return GL_ZERO;
+-        case 2: return GL_ONE;
+-        case 3: return GL_SRC_COLOR;
+-        case 4: return GL_ONE_MINUS_SRC_COLOR;
+-        case 5: return GL_SRC_ALPHA;
+-        case 6: return GL_ONE_MINUS_SRC_ALPHA;
+-        case 7: return GL_DST_ALPHA;
+-        case 8: return GL_ONE_MINUS_DST_ALPHA;
+-        case 9: return GL_DST_COLOR;
+-        case 10: return GL_ONE_MINUS_DST_COLOR;
++        case 0: return GL_ZERO;
++        case 1: return GL_ONE;
++        case 0x300: return GL_SRC_COLOR;
++        case 0x301: return GL_ONE_MINUS_SRC_COLOR;
++        case 0x302: return GL_SRC_ALPHA;
++        case 0x303: return GL_ONE_MINUS_SRC_ALPHA;
++        case 0x304: return GL_DST_ALPHA;
++        case 0x305: return GL_ONE_MINUS_DST_ALPHA;
++        case 0x306: return GL_DST_COLOR;
++        case 0x307: return GL_ONE_MINUS_DST_COLOR;
++        case 0x308: return GL_SRC_ALPHA_SATURATE;
++        case 0x8001: return GL_CONSTANT_COLOR;
++        case 0x8002: return GL_ONE_MINUS_CONSTANT_COLOR;
++        case 0x8003: return GL_CONSTANT_ALPHA;
++        case 0x8004: return GL_ONE_MINUS_CONSTANT_ALPHA;
+         default: return GL_ONE;
+     }
+ }
+ 
+ GLenum BlendOp(uint32_t v) {
+     switch (v) {
+-        case 2: return GL_FUNC_SUBTRACT;          // D3DBLENDOP_SUBTRACT
+-        case 3: return GL_FUNC_REVERSE_SUBTRACT;  // D3DBLENDOP_REVSUBTRACT
+-        case 4: return GL_MIN;                    // D3DBLENDOP_MIN
+-        case 5: return GL_MAX;                    // D3DBLENDOP_MAX
++        case 0x800A: return GL_FUNC_SUBTRACT;
++        case 0x800B: return GL_FUNC_REVERSE_SUBTRACT;
++        case 0x8007: return GL_MIN;
++        case 0x8008: return GL_MAX;
+         default: return GL_FUNC_ADD;
+     }
+ }
+ 
+ GLenum CmpFunc(uint32_t v) {
+-    if (v >= 0x200) return GLenum(v);  // NV2A uses GL compare constants directly
+-    switch (v) {
+-        case 1: return GL_NEVER;
+-        case 2: return GL_LESS;
+-        case 3: return GL_EQUAL;
+-        case 4: return GL_LEQUAL;
+-        case 5: return GL_GREATER;
+-        case 6: return GL_NOTEQUAL;
+-        case 7: return GL_GEQUAL;
+-        case 8: return GL_ALWAYS;
+-        default: return GL_LEQUAL;
+-    }
++    if (v >= 0x200 && v <= 0x207) return GLenum(v);
++    return GL_ALWAYS;
+ }
+ 
+ GLenum StencilOp(uint32_t v) {
+     switch (v) {
+-        case 2: return GL_ZERO;
+-        case 3: return GL_REPLACE;
+-        case 4: return GL_INCR;       // D3DSTENCILOP_INCRSAT
+-        case 5: return GL_DECR;       // D3DSTENCILOP_DECRSAT
+-        case 6: return GL_INVERT;
+-        case 7: return GL_INCR_WRAP;
+-        case 8: return GL_DECR_WRAP;
++        case 0: return GL_ZERO;
++        case 0x1E01: return GL_REPLACE;
++        case 0x1E02: return GL_INCR;
++        case 0x1E03: return GL_DECR;
++        case 0x150A: return GL_INVERT;
++        case 0x8507: return GL_INCR_WRAP;
++        case 0x8508: return GL_DECR_WRAP;
+         default: return GL_KEEP;
+     }
+ }
+@@ -300,7 +295,9 @@ GLenum WrapMode(uint32_t d3d) {
+     switch (d3d) {
+         case 1: return GL_REPEAT;
+         case 2: return GL_MIRRORED_REPEAT;
+-        case 3: return GL_CLAMP_TO_EDGE;
++        case 3:
++        case 4:
++        case 5: return GL_CLAMP_TO_EDGE;
+         default: return GL_REPEAT;
+     }
+ }
