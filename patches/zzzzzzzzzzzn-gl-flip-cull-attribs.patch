@@ -1,0 +1,54 @@
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+index 7a3fce5..e524ec8 100644
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -109,6 +109,7 @@ struct GlProcs {
+     PFNGLDELETEVERTEXARRAYSPROC DeleteVertexArrays = nullptr;
+     PFNGLBINDVERTEXARRAYPROC BindVertexArray = nullptr;
+     PFNGLENABLEVERTEXATTRIBARRAYPROC EnableVertexAttribArray = nullptr;
++    PFNGLDISABLEVERTEXATTRIBARRAYPROC DisableVertexAttribArray = nullptr;
+     PFNGLVERTEXATTRIBPOINTERPROC VertexAttribPointer = nullptr;
+     PFNGLCREATESHADERPROC CreateShader = nullptr;
+     PFNGLDELETESHADERPROC DeleteShader = nullptr;
+@@ -159,6 +160,7 @@ struct GlProcs {
+         LOAD_GL(DeleteVertexArrays);
+         LOAD_GL(BindVertexArray);
+         LOAD_GL(EnableVertexAttribArray);
++        LOAD_GL(DisableVertexAttribArray);
+         LOAD_GL(VertexAttribPointer);
+         LOAD_GL(CreateShader);
+         LOAD_GL(DeleteShader);
+@@ -511,14 +513,12 @@ public:
+         // Cull: the guest's modes name the winding culled in its own y down screen space, and a host window is the
+         // other way up, so the GL face that is culled follows the front face setting
+         uint32_t cull = s.rs[kRsCullMode];
+-        bool front_cw_gl = s.rs[kRsFrontFace] == kCullCcw;  // the guest's counter clockwise front is a host clockwise one
+-        glFrontFace(front_cw_gl ? GL_CW : GL_CCW);
+         if (cull != kCullCw && cull != kCullCcw) {
+             glDisable(GL_CULL_FACE);
+         } else {
+             glEnable(GL_CULL_FACE);
+-            GLenum culled = cull == kCullCcw ? GL_CW : GL_CCW;
+-            glCullFace(culled == (front_cw_gl ? GL_CW : GL_CCW) ? GL_FRONT : GL_BACK);
++            glFrontFace(cull == kCullCw ? GL_CCW : GL_CW);
++            glCullFace(GL_BACK);
+         }
+         if (points) glDisable(GL_CULL_FACE);
+ 
+@@ -580,6 +580,7 @@ public:
+                                       reinterpret_cast<void*>(size_t(loc) * 16));
+             loc++;
+         }
++        for (int l = loc; l < 16; l++) GLFN(DisableVertexAttribArray)(GLuint(l));
+ 
+         GLenum mode = GL_TRIANGLES;
+         if (as.topology == Topology::Points) mode = GL_POINTS;
+@@ -626,7 +627,7 @@ public:
+ #else
+             const GLenum filter = GL_LINEAR;
+ #endif
+-            GLFN(BlitFramebuffer)(0, 0, GLint(rt.w), GLint(rt.h), 0, win_h, win_w, 0, GL_COLOR_BUFFER_BIT,
++            GLFN(BlitFramebuffer)(0, 0, GLint(rt.w), GLint(rt.h), 0, 0, win_w, win_h, GL_COLOR_BUFFER_BIT,
+                                   filter);
+             GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
+         }
