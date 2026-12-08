@@ -1,0 +1,24 @@
+diff --git a/runtime/gpu/glsl_shaders.cpp b/runtime/gpu/glsl_shaders.cpp
+index 5e4c34b..207066e 100644
+--- a/runtime/gpu/glsl_shaders.cpp
++++ b/runtime/gpu/glsl_shaders.cpp
+@@ -915,17 +915,8 @@ constexpr float kFogTableLinear = 3.0f;
+ 
+ // D3DCMP index the state stores, as Cmp() in the backends reads it
+ uint32_t CmpIndex(uint32_t v) {
+-    switch (v) {
+-        case 1: return 0;  // never
+-        case 2: return 1;  // less
+-        case 3: return 2;  // equal
+-        case 4: return 3;  // lequal
+-        case 5: return 4;  // greater
+-        case 6: return 5;  // notequal
+-        case 7: return 6;  // gequal
+-        case 8: return 7;  // always
+-        default: return 3;
+-    }
++    if (v >= 0x200 && v <= 0x207) return v - 0x200;
++    return 7;  // always
+ }
+ 
+ }  // namespace
