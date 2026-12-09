@@ -49,7 +49,7 @@ mkdir -p "$TERMUX_EXTRACT"
 PACKAGES=(clang lld libllvm libc++ zlib zstd libxml2 libffi ncurses libiconv liblzma)
 
 python3 - "$PKGS_IDX" "$TERMUX_MIRROR" "$WORK_DIR/debs" "$TERMUX_EXTRACT" "${PACKAGES[@]}" <<'PY'
-import os, re, subprocess, sys, urllib.request
+import os, re, subprocess, sys
 
 idx_path, mirror, deb_dir, out_dir = sys.argv[1:5]
 wanted = sys.argv[5:]
@@ -74,7 +74,7 @@ for p in wanted:
     if not os.path.exists(deb):
         url = f"{mirror}/{rel}"
         print(f"Downloading {p}: {url}")
-        urllib.request.urlretrieve(url, deb)
+        subprocess.check_call(["curl", "-fsSL", "--retry", "3", "-o", deb, url])
     subprocess.check_call(["dpkg-deb", "-x", deb, out_dir])
 PY
 
