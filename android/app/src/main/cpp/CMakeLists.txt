@@ -75,6 +75,7 @@ else()
     endif()
 
     set(HULK_GEN "${CMAKE_CURRENT_BINARY_DIR}/generated/game")
+    set(HULK_GEN_USA "${CMAKE_CURRENT_BINARY_DIR}/generated/game_usa")
     file(GLOB HULK_HOST_SOURCES CONFIGURE_DEPENDS "${HULK_ROOT}/src/*/*.cpp" "${HULK_ROOT}/src/*/*.h")
     add_custom_command(
         OUTPUT "${HULK_GEN}/image_symbols.h" "${HULK_GEN}/hook_exports.h" "${HULK_GEN}/code_stubs.cpp"
@@ -82,17 +83,27 @@ else()
         COMMAND "${hulk_recomp}" "${HULK_ROOT}/config/game.toml" "${HULK_GEN}" --xdk "${HULK_SDK}/xdk"
                 --host-headers "${HULK_ROOT}/src"
         DEPENDS "${HULK_ROOT}/config/game.toml" ${HULK_HOST_SOURCES}
-        COMMENT "Generating the image's headers and the host's code stubs"
+        COMMENT "Generating the EU image's headers and the host's code stubs"
         VERBATIM)
     add_custom_target(hulk_host_headers DEPENDS "${HULK_GEN}/image_symbols.h" "${HULK_GEN}/hook_exports.h"
                                                "${HULK_GEN}/code_stubs.cpp")
-    message(STATUS "Hulk: image headers generated at build time by ${hulk_recomp}")
+    add_custom_command(
+        OUTPUT "${HULK_GEN_USA}/image_symbols.h" "${HULK_GEN_USA}/hook_exports.h" "${HULK_GEN_USA}/code_stubs.cpp"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${HULK_GEN_USA}"
+        COMMAND "${hulk_recomp}" "${HULK_ROOT}/config/game_usa.toml" "${HULK_GEN_USA}" --xdk "${HULK_SDK}/xdk"
+                --host-headers "${HULK_ROOT}/src"
+        DEPENDS "${HULK_ROOT}/config/game_usa.toml" ${HULK_HOST_SOURCES}
+        COMMENT "Generating the USA image's headers and the host's code stubs"
+        VERBATIM)
+    add_custom_target(hulk_host_headers_usa DEPENDS "${HULK_GEN_USA}/image_symbols.h" "${HULK_GEN_USA}/hook_exports.h"
+                                                   "${HULK_GEN_USA}/code_stubs.cpp")
+    message(STATUS "Hulk: EU & USA image headers generated at build time by ${hulk_recomp}")
+endif()
+if(NOT DEFINED HULK_GEN_USA)
+    set(HULK_GEN_USA "${HULK_ROOT}/generated/game_usa")
 endif()
 
 # --- The image's SHA-1 -----------------------------------------------------------------
-# runtime/app/game_files.cpp checks that the game it finds in assets/ is the release this host was recompiled from. On a
-# desktop the executable target writes kImageSha1 beside its build from the xbe; here it comes from the same config's
-# sha1, the way the SDK's Linux host does it when the xbe is not in the checkout (cmake/XbeRecomp.cmake).
 file(STRINGS "${HULK_ROOT}/config/game.toml" hulk_sha1_line REGEX "^sha1 *=")
 string(REGEX REPLACE "^sha1 *= *\"([0-9a-fA-F]+)\".*$" "\\1" hulk_image_sha1 "${hulk_sha1_line}")
 string(LENGTH "${hulk_image_sha1}" hulk_image_sha1_len)
@@ -101,6 +112,15 @@ if(NOT hulk_image_sha1_len EQUAL 40)
 endif()
 set(HULK_XBE_HASH "${CMAKE_CURRENT_BINARY_DIR}/HulkRecompiled_xbe.cpp")
 file(CONFIGURE OUTPUT "${HULK_XBE_HASH}" CONTENT "extern const char kImageSha1[] = \"${hulk_image_sha1}\";\n")
+
+file(STRINGS "${HULK_ROOT}/config/game_usa.toml" hulk_usa_sha1_line REGEX "^sha1 *=")
+string(REGEX REPLACE "^sha1 *= *\"([0-9a-fA-F]+)\".*$" "\\1" hulk_usa_image_sha1 "${hulk_usa_sha1_line}")
+string(LENGTH "${hulk_usa_image_sha1}" hulk_usa_image_sha1_len)
+if(NOT hulk_usa_image_sha1_len EQUAL 40)
+    message(FATAL_ERROR "config/game_usa.toml has no 40-char hex sha1 (got '${hulk_usa_image_sha1}')")
+endif()
+set(HULK_USA_XBE_HASH "${CMAKE_CURRENT_BINARY_DIR}/HulkRecompiledUSA_xbe.cpp")
+file(CONFIGURE OUTPUT "${HULK_USA_XBE_HASH}" CONTENT "extern const char kImageSha1[] = \"${hulk_usa_image_sha1}\";\n")
 
 # --- ImGui and toml++ --------------------------------------------------------------
 # The port's native Dolly frontend draws through ImGui (imgui_impl_sdl3 + imgui_impl_opengl3) and reads its settings
@@ -176,3 +196,37 @@ target_link_options(main PRIVATE -Wl,--export-dynamic -Wl,-z,max-page-size=16384
 
 # SDLActivity derives the file name from getLibraries() ("main"), so the output has to be libmain.so exactly.
 set_target_properties(main PROPERTIES OUTPUT_NAME "main")
+
+# Second host library for the North American (USA) release, loaded by MainActivity when a USA ISO is installed.
+if(TARGET hulk_host_headers_usa OR EXISTS "${HULK_GEN_USA}/code_stubs.cpp")
+    add_library(main_usa SHARED
+        android_main.cpp
+        ${HULK_RUNTIME_SOURCES}
+        ${HULK_GAME_SOURCES}
+        "${HULK_GEN_USA}/code_stubs.cpp"
+        "${HULK_USA_XBE_HASH}"
+        "${hulk_imgui}/imgui.cpp"
+        "${hulk_imgui}/imgui_draw.cpp"
+        "${hulk_imgui}/imgui_tables.cpp"
+        "${hulk_imgui}/imgui_widgets.cpp"
+        "${hulk_imgui}/backends/imgui_impl_sdl3.cpp"
+        "${hulk_imgui}/backends/imgui_impl_opengl3.cpp")
+    set_source_files_properties("${HULK_GEN_USA}/code_stubs.cpp" PROPERTIES GENERATED TRUE)
+    if(TARGET hulk_host_headers_usa)
+        add_dependencies(main_usa hulk_host_headers_usa)
+    endif()
+    target_include_directories(main_usa PRIVATE
+        "${HULK_ROOT}/src"
+        "${HULK_SDK}/runtime"
+        "${HULK_GEN_USA}"
+        "${hulk_imgui}")
+    target_compile_definitions(main_usa PRIVATE
+        HULK_ANDROID=1
+        HULK_USA=1
+        XBE_GLES=1
+        X86_GAME_CODE_DYNAMIC=1
+        IMGUI_IMPL_OPENGL_ES3=1)
+    target_link_libraries(main_usa PRIVATE SDL3::SDL3 ${hulk_toml} GLESv3 EGL log android dl)
+    target_link_options(main_usa PRIVATE -Wl,--export-dynamic -Wl,-z,max-page-size=16384)
+    set_target_properties(main_usa PROPERTIES OUTPUT_NAME "main_usa")
+endif()

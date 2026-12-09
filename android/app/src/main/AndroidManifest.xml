@@ -16,6 +16,8 @@
     <!-- co-op over system link, as on the desktop builds; vibration for the pad's rumble -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- required to prompt Android's installer after compiling & repacking the game library on-device -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
@@ -45,6 +47,12 @@
             android:launchMode="singleInstance"
             android:preferMinimalPostProcessing="true"
             android:screenOrientation="sensorLandscape" />
+        <!-- Serves the self-repacked APK to Android's PackageInstaller after on-device compilation -->
+        <provider
+            android:name=".ApkFileProvider"
+            android:authorities="org.hulkrecompiled.apkprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

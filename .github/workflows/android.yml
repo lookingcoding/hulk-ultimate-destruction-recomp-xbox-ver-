@@ -196,7 +196,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ninja-build cmake git \
+            ninja-build cmake git patchelf curl python3 \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
             libxss-dev libxtst-dev libxkbcommon-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
@@ -212,6 +212,18 @@ jobs:
           test -x "$XBE_RECOMP"
           echo "$HULK_XBE_RECOMP_BUILD/compiler" >> "$GITHUB_PATH"
           echo "xbe_recomp: $XBE_RECOMP"
+
+      - name: Stage on-device arm64 toolchain (xbe_recomp, clang, lld) and recomp assets
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk/toolchains" ]; then
+            mapfile -t ndks < <(printf '%s\n' "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* | sort -V)
+            ndk=${ndks[${#ndks[@]} - 1]}
+          fi
+          export ANDROID_NDK_HOME="$ndk"
+          chmod +x android/tools/prepare-ondevice-toolchain.sh
+          ./android/tools/prepare-ondevice-toolchain.sh
 
       - uses: actions/setup-java@v4
         with:
@@ -231,19 +243,24 @@ jobs:
 
       # The APK is what reaches a device, so the library pair, the fingerprint and the GL ES floor are checked in it —
       # not in the build tree libmain.so the native job already looked at.
-      - name: "Check the APK: both libraries, the image SHA-1, the ABI and the GL ES 3.2 requirement"
+      - name: "Check the APK: both libraries, the on-device toolchain, the image SHA-1, the ABI and the GL ES 3.2 requirement"
         run: |
           set -eu
           # bash globs rather than `ls | head`: the glob keeps the path verbatim, even under a workspace with spaces
           apks=(android/app/build/outputs/apk/debug/*.apk)
           apk=${apks[0]}
           test -f "$apk"
-          echo "APK: $apk"
+          echo "APK: $apk ($(stat -c%s "$apk") bytes)"
           entries=$(unzip -Z1 "$apk")
           printf '%s\n' "$entries" | grep -E '^lib/arm64-v8a/'
-          for lib in libmain.so libSDL3.so; do
+          for lib in libmain.so libmain_usa.so libSDL3.so libxbe_recomp.so libclang.so liblld.so; do
             if ! printf '%s\n' "$entries" | grep -Fxq "lib/arm64-v8a/$lib"; then
               echo "the APK has no lib/arm64-v8a/$lib"; exit 1
+            fi
+          done
+          for asset in assets/recomp/config/game.toml assets/recomp/config/game_usa.toml assets/recomp/hulk-debug.keystore assets/recomp/hulk-android-tables.h; do
+            if ! printf '%s\n' "$entries" | grep -Fxq "$asset"; then
+              echo "the APK has no $asset"; exit 1
             fi
           done
 

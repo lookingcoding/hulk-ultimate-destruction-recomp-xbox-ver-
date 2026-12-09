@@ -93,7 +93,27 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("hulk-debug.keystore")
+            storePassword = "android"
+            keyAlias = "hulkdebug"
+            keyPassword = "android"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Extract native executables (libxbe_recomp.so, libclang.so, liblld.so) to nativeLibraryDir
+            // so ProcessBuilder can exec them on-device under Android 10+ SELinux rules.
+            useLegacyPackaging = true
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
@@ -115,6 +135,7 @@ dependencies {
     } else {
         implementation(files(fetchSdl3AndroidArchive))
     }
+    implementation("com.android.tools.build:apksig:8.7.3")
 }
 
 // The APK's native libraries.
