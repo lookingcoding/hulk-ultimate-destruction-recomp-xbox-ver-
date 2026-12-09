@@ -1,12 +1,10 @@
-# Hulk Recompiled on Android (arm64-v8a)
+# Hulk Recompiled on Android (arm64-v8a, Tester Preview)
 
-This folder is the Android build scaffold: a real, buildable app shell around SDL3's activity, with the port's native
-library in [`app/src/main/cpp`](app/src/main/cpp). It is deliberately separate from the desktop CMake project, so
-adding Android changes nothing about the Windows or Linux builds.
+We **do have a tester preview Android APK** available in [Releases (`v0.5.9-android-preview`)](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/releases/tag/v0.5.9-android-preview).
 
-**The recompiled game is not linked into this build yet.** The library currently brings up SDL3, a GL ES 3.0 context and
-the storage paths, presents a cleared frame, and logs what a device reports. That keeps the scaffold honest and
-testable, and keeps the remaining work where it can be reviewed instead of hidden in one giant commit.
+This folder holds the Android build: a first-run ISO/XISO launcher (`LauncherActivity`), the on-device ARM64 recompiler/compiler/repacker pipeline (`xbe_recomp` + `clang` + `lld` + `apksig`), SDL3's activity (`MainActivity`), and both EU (`libmain.so`) and USA (`libmain_usa.so`) native host libraries in [`app/src/main/cpp`](app/src/main/cpp).
+
+**Tester preview status:** This is an early test build with **no mobile/touch controls yet** (a controller is needed), and it has not been tested on a physical Android device yet because the developer does not own one. Feedback and logs are welcome on [#33](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/issues/33).
 
 ## Layout
 

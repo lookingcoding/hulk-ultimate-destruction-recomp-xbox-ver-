@@ -147,12 +147,13 @@ Keyboard and mouse input is mapped to player 1 alongside any connected Xbox/Play
    play.bat
    ```
 
-### Android (arm64-v8a, scaffold)
+### Android (arm64-v8a, Tester Preview)
 
-`android/` holds the Android build: SDL3's activity and the port's native library. The recompiled game is not linked
-into it yet, and the scaffold builds and runs on its own (a cleared frame and a platform log) so the remaining port
-work can be reviewed one piece at a time. See [android/README.md](android/README.md) for the APK build (Gradle + NDK)
-and the list of blockers.
+We **do have a tester preview Android version** available in [Releases (`v0.5.9-android-preview`)](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/releases/tag/v0.5.9-android-preview).
+
+- **No PC required:** install the APK, pick your Xbox `.xiso`/`.iso` (EU or USA) in the first-run launcher, let it recompile and build the game code on the device, and tap **Update** once when Android prompts you.
+- **Early test build caveats:** there are **no mobile/touch controls yet** (connect a Bluetooth/USB controller), and it has not been tested on a physical Android device yet because the developer does not have one.
+- Feedback and logs are tracked on [#33](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/issues/33). See [android/README.md](android/README.md) for technical details and building from source.
 
 ---
 
