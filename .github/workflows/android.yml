@@ -230,6 +230,18 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Run launcher disc manager unit tests
+        run: |
+          set -eu
+          test_dir="$RUNNER_TEMP/disc-manager-test"
+          rm -rf "$test_dir"
+          mkdir -p "$test_dir/classes" "$test_dir/work"
+          javac --release 17 -d "$test_dir/classes" \
+            android/app/src/main/java/org/hulkrecompiled/XisoExtractor.java \
+            android/app/src/main/java/org/hulkrecompiled/DiscManager.java \
+            android/app/src/test/java/org/hulkrecompiled/DiscManagerTest.java
+          java -cp "$test_dir/classes" org.hulkrecompiled.DiscManagerTest "$test_dir/work"
+
       # no gradle-wrapper.jar is committed: the wrapper properties pin Gradle 8.12, and this installs that same version
       - uses: gradle/actions/setup-gradle@v4
         with:
