@@ -220,6 +220,47 @@ final class DiscManager {
     }
 
     /**
+     * Builds the exact CLI invocation for {@code xbe_recomp}:
+     * {@code xbe_recomp <config.toml> <xbe_path> <out_dir> --xdk <xdk_dir>}.
+     *
+     * <p>Passing {@code xbeFile} explicitly as {@code args[1]} and {@code genDir} as {@code args[2]}
+     * avoids accidentally passing {@code genDir} as the XBE override.</p>
+     */
+    static List<String> buildRecompCommand(File xbeRecompBin, File configToml, File xbeFile, File genDir, File xdkDir) {
+        List<String> cmd = new ArrayList<>(6);
+        cmd.add(xbeRecompBin.getAbsolutePath());
+        cmd.add(configToml.getAbsolutePath());
+        cmd.add(xbeFile.getAbsolutePath());
+        cmd.add(genDir.getAbsolutePath());
+        cmd.add("--xdk");
+        cmd.add(xdkDir.getAbsolutePath());
+        return cmd;
+    }
+
+    /**
+     * Selects only the generated game-code translation units that belong in {@code libHulkRecompiled[USA].so}
+     * ({@code x86_func_mapping.cpp} / {@code code_tables.cpp} plus {@code x86_recomp.*.cpp}), excluding
+     * host-only {@code code_stubs.cpp}.
+     */
+    static List<File> selectGeneratedSources(File genDir) {
+        if (genDir == null || !genDir.isDirectory()) return Collections.emptyList();
+        File[] files = genDir.listFiles();
+        if (files == null || files.length == 0) return Collections.emptyList();
+        List<File> out = new ArrayList<>();
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String name = f.getName();
+            if (name.equals("x86_func_mapping.cpp")
+                    || name.equals("code_tables.cpp")
+                    || (name.startsWith("x86_recomp.") && name.endsWith(".cpp"))) {
+                out.add(f);
+            }
+        }
+        out.sort(Comparator.comparingLong(File::length).reversed().thenComparing(File::getName));
+        return out;
+    }
+
+    /**
      * Inspects {@code assetsDir} for a readable, validated EU/USA Hulk disc image (or loose extracted game).
      * Never reports {@link Status#READY} unless the file can actually be opened/read and its
      * {@code default.xbe} matches a supported EU or USA SHA-1.

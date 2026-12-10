@@ -239,6 +239,7 @@ jobs:
           javac --release 17 -d "$test_dir/classes" \
             android/app/src/main/java/org/hulkrecompiled/XisoExtractor.java \
             android/app/src/main/java/org/hulkrecompiled/DiscManager.java \
+            android/app/src/main/java/org/hulkrecompiled/LauncherLog.java \
             android/app/src/test/java/org/hulkrecompiled/DiscManagerTest.java
           java -cp "$test_dir/classes" org.hulkrecompiled.DiscManagerTest "$test_dir/work"
 

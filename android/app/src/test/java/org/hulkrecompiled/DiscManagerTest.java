@@ -39,6 +39,9 @@ public final class DiscManagerTest {
         run("failedReplacementPreservesValidDiscAndSaves", () -> testFailedReplacementPreservesValidDiscAndSaves(new File(tmpRoot, "t10")));
         run("unknownImageRejectedAcrossAllEntryPaths", () -> testUnknownImageRejectedAcrossAllEntryPaths(new File(tmpRoot, "t11")));
         run("strayPreviewXbeCleanedAndLooseGamePreserved", () -> testStrayPreviewXbeCleanedAndLooseGamePreserved(new File(tmpRoot, "t12")));
+        run("buildRecompCommandContract", () -> testBuildRecompCommandContract(new File(tmpRoot, "t13")));
+        run("selectGeneratedSourcesExcludesHostStubs", () -> testSelectGeneratedSourcesExcludesHostStubs(new File(tmpRoot, "t14")));
+        run("launcherLogSanitizesBoundsAndExports", () -> testLauncherLogSanitizesBoundsAndExports(new File(tmpRoot, "t15")));
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
@@ -517,6 +520,77 @@ public final class DiscManagerTest {
         DiscManager.DiscState s2 = mgr.inspect(assets, xbeCache, null);
         assertEquals(DiscManager.Status.READY, s2.status, "Genuine loose extracted game is READY");
         assertTrue(strayXbe.isFile() && rcf.isFile(), "Loose extracted game files preserved");
+    }
+
+    private static void testBuildRecompCommandContract(File dir) {
+        File bin = new File(dir, "libxbe_recomp.so");
+        File cfg = new File(dir, "recomp/config/game_usa.toml");
+        File xbe = new File(dir, "xbe_cache/default.xbe");
+        File gen = new File(dir, "recomp_work/generated");
+        File xdk = new File(dir, "recomp/xdk");
+
+        java.util.List<String> cmd = DiscManager.buildRecompCommand(bin, cfg, xbe, gen, xdk);
+        assertEquals(6, cmd.size(), "xbe_recomp command arg count");
+        assertEquals(bin.getAbsolutePath(), cmd.get(0), "argv[0] is binary");
+        assertEquals(cfg.getAbsolutePath(), cmd.get(1), "args[0] is config.toml");
+        assertEquals(xbe.getAbsolutePath(), cmd.get(2), "args[1] must be default.xbe (not generated dir)");
+        assertEquals(gen.getAbsolutePath(), cmd.get(3), "args[2] must be generated output dir");
+        assertEquals("--xdk", cmd.get(4), "xdk flag");
+        assertEquals(xdk.getAbsolutePath(), cmd.get(5), "xdk dir");
+    }
+
+    private static void testSelectGeneratedSourcesExcludesHostStubs(File dir) throws Exception {
+        deleteRecursive(dir);
+        dir.mkdirs();
+        Files.write(new File(dir, "x86_func_mapping.cpp").toPath(), "mapping".getBytes(StandardCharsets.US_ASCII));
+        Files.write(new File(dir, "x86_recomp.0.cpp").toPath(), "part0".getBytes(StandardCharsets.US_ASCII));
+        Files.write(new File(dir, "x86_recomp.1.cpp").toPath(), "part1_longer".getBytes(StandardCharsets.US_ASCII));
+        Files.write(new File(dir, "code_stubs.cpp").toPath(), "host_only_stubs".getBytes(StandardCharsets.US_ASCII));
+        Files.write(new File(dir, "x86_recomp_shared.h").toPath(), "header".getBytes(StandardCharsets.US_ASCII));
+
+        java.util.List<File> selected = DiscManager.selectGeneratedSources(dir);
+        assertEquals(3, selected.size(), "Only mapping + partition .cpp files should be selected");
+        for (File f : selected) {
+            assertTrue(!f.getName().equals("code_stubs.cpp"), "Host-only code_stubs.cpp must be excluded");
+        }
+    }
+
+    private static void testLauncherLogSanitizesBoundsAndExports(File dir) throws Exception {
+        deleteRecursive(dir);
+        File logFile = new File(dir, "logs/launcher.log");
+        LauncherLog log = new LauncherLog(logFile, 4096);
+        log.startSession("Android 13 (API 33), abi=arm64-v8a");
+        log.log("import", "picked content://com.android.externalstorage.documents/document/primary%3Ahulk.xiso by user@example.com");
+        log.logCommand("build:recomp", java.util.Arrays.asList(
+                "/data/app/~~abc/org.hulkrecompiled/lib/arm64/libxbe_recomp.so",
+                "/data/user/0/org.hulkrecompiled/files/recomp/config/game_usa.toml",
+                "/data/user/0/org.hulkrecompiled/files/xbe_cache/default.xbe",
+                "/data/user/0/org.hulkrecompiled/files/recomp_work/generated"));
+        log.logToolFailure("build:recomp", "libxbe_recomp.so", 1,
+                "/storage/emulated/0/Android/data/org.hulkrecompiled/files/assets/test.iso: error");
+
+        assertTrue(log.hasLog(), "Log file must exist after failure");
+        java.io.ByteArrayOutputStream exported = new java.io.ByteArrayOutputStream();
+        log.exportTo(exported);
+        String text = new String(exported.toByteArray(), StandardCharsets.UTF_8);
+
+        assertTrue(!text.contains("content://"), "content:// URI must be redacted");
+        assertTrue(!text.contains("user@example.com"), "Email must be redacted");
+        assertTrue(!text.contains("/data/user/0/"), "User ID path prefix must be sanitized");
+        assertTrue(!text.contains("/storage/emulated/0/"), "External storage user prefix must be sanitized");
+        assertTrue(text.contains("<redacted-uri>"), "URI placeholder present");
+        assertTrue(text.contains("<redacted-email>"), "Email placeholder present");
+        assertTrue(text.contains("libxbe_recomp.so exited with code 1"), "Tool failure exit code preserved");
+        assertTrue(text.contains("game_usa.toml"), "Useful config filename preserved");
+
+        // Verify size bounding when many lines are written.
+        for (int i = 0; i < 120; i++) {
+            log.log("build:compile", "unit " + i + " compiled cleanly with padding_0123456789_abcdef");
+        }
+        assertTrue(logFile.length() <= 4096, "Log file must stay bounded (was " + logFile.length() + ")");
+        String bounded = new String(Files.readAllBytes(logFile.toPath()), StandardCharsets.UTF_8);
+        assertTrue(bounded.contains("earlier launcher log trimmed"), "Trim marker present after rotation");
+        assertTrue(bounded.contains("unit 119"), "Most recent diagnostic lines preserved");
     }
 
     private static File writeSaveFixture(File dir) throws IOException {
