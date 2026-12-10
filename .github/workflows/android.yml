@@ -230,6 +230,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Run launcher disc manager unit tests
+        run: |
+          set -eu
+          test_dir="$RUNNER_TEMP/disc-manager-test"
+          rm -rf "$test_dir"
+          mkdir -p "$test_dir/classes" "$test_dir/work"
+          javac --release 17 -d "$test_dir/classes" \
+            android/app/src/main/java/org/hulkrecompiled/XisoExtractor.java \
+            android/app/src/main/java/org/hulkrecompiled/DiscManager.java \
+            android/app/src/main/java/org/hulkrecompiled/LauncherLog.java \
+            android/app/src/test/java/org/hulkrecompiled/DiscManagerTest.java
+          java -cp "$test_dir/classes" org.hulkrecompiled.DiscManagerTest "$test_dir/work"
+
       # no gradle-wrapper.jar is committed: the wrapper properties pin Gradle 8.12, and this installs that same version
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -258,11 +271,21 @@ jobs:
               echo "the APK has no lib/arm64-v8a/$lib"; exit 1
             fi
           done
-          for asset in assets/recomp/config/game.toml assets/recomp/config/game_usa.toml assets/recomp/hulk-debug.keystore assets/recomp/hulk-android-tables.h; do
+          for asset in assets/recomp/config/game.toml assets/recomp/config/game_usa.toml assets/recomp/hulk-android-tables.h assets/preview-signer/key.pk8 assets/preview-signer/cert.der; do
             if ! printf '%s\n' "$entries" | grep -Fxq "$asset"; then
               echo "the APK has no $asset"; exit 1
             fi
           done
+
+          build_tools=${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools
+          mapfile -t apksigner_jars < <(printf '%s\n' "$build_tools"/*/lib/apksigner.jar | sort -V)
+          apksigner_jar=${apksigner_jars[${#apksigner_jars[@]} - 1]}
+          sign_test="$RUNNER_TEMP/apk-repacker-test"
+          mkdir -p "$sign_test"
+          javac --release 17 -cp "$apksigner_jar" -d "$sign_test" \
+            android/app/src/main/java/org/hulkrecompiled/ApkRepacker.java \
+            android/app/src/test/java/org/hulkrecompiled/ApkRepackerTest.java
+          java -cp "$sign_test:$apksigner_jar" org.hulkrecompiled.ApkRepackerTest "$apk" "$sign_test"
 
           unpack="$RUNNER_TEMP/apk-libs"
           rm -rf "$unpack"; mkdir -p "$unpack"

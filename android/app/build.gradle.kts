@@ -1,5 +1,6 @@
 import java.io.File
 import java.net.URI
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
@@ -136,6 +137,40 @@ dependencies {
         implementation(files(fetchSdl3AndroidArchive))
     }
     implementation("com.android.tools.build:apksig:8.7.3")
+}
+
+// The preview already ships this debug signing identity for on-device updates. Export it on
+// the build host so Android does not have to open a PKCS#12 store with device-specific providers.
+abstract class ExportPreviewSigner : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val keystore: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val assets: DirectoryProperty
+
+    @TaskAction
+    fun export() {
+        val password = "android".toCharArray()
+        val store = KeyStore.getInstance("PKCS12")
+        keystore.get().asFile.inputStream().use { store.load(it, password) }
+        val key = store.getKey("hulkdebug", password)
+        val chain = store.getCertificateChain("hulkdebug")
+        check(key.algorithm == "RSA" && key.format == "PKCS#8" && chain.size == 1) {
+            "Expected a self-signed RSA debug identity"
+        }
+        val destination = assets.dir("preview-signer").get().asFile.apply { mkdirs() }
+        destination.resolve("key.pk8").writeBytes(key.encoded)
+        destination.resolve("cert.der").writeBytes(chain.single().encoded)
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("debug")) { variant ->
+    val signer = tasks.register<ExportPreviewSigner>("exportPreviewSigner") {
+        keystore.set(layout.projectDirectory.file("hulk-debug.keystore"))
+        assets.set(layout.buildDirectory.dir("generated/previewSignerAssets"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(signer, ExportPreviewSigner::assets)
 }
 
 // The APK's native libraries.

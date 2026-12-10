@@ -2,11 +2,14 @@ package org.hulkrecompiled;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -19,15 +22,16 @@ import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -38,17 +42,21 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * PC-free Android launcher:
  * 1. Lets the user pick their Xbox .xiso / .iso via Android's file picker (ACTION_OPEN_DOCUMENT).
- * 2. Extracts default.xbe, detects EU vs USA by SHA-1.
+ * 2. Validates readability, extracts default.xbe into app-private cache, and strictly verifies EU vs USA SHA-1.
  * 3. Runs bundled ARM64 libxbe_recomp.so -> libclang.so -> liblld.so on-device to compile
  *    libHulkRecompiled[USA].so.
- * 4. Repacks and signs the APK with the compiled library (same debug keystore) and prompts
+ * 4. Repacks and signs the APK with the compiled library (same debug certificate) and prompts
  *    Android's installer to update in-place.
- * 5. Once both disc and compiled library are installed, launches straight into MainActivity (SDL3).
+ * 5. Writes a bounded, sanitized plain-text launcher.log that survives failures and can be explicitly
+ *    saved or shared by the user.
  */
 public class LauncherActivity extends Activity {
     private static final int REQ_PICK_ISO = 1001;
-    private static final String SHA1_EU = "8e4f5b90c59f10ffb8094862f7f6e6a7a7d76fd0";
-    private static final String SHA1_USA = "d5e7da38af1c3acbf6babe2b11a3e4c849a33362";
+    private static final int REQ_EXPORT_LOG = 1002;
+    private static final String PREFS_NAME = "hulk_launcher";
+
+    private final DiscManager discManager = new DiscManager();
+    private LauncherLog launcherLog;
 
     private TextView discStatus;
     private TextView libStatus;
@@ -57,24 +65,37 @@ public class LauncherActivity extends Activity {
     private Button pickButton;
     private Button buildButton;
     private Button launchButton;
+    private Button saveLogButton;
+    private Button shareLogButton;
 
     private volatile boolean busy = false;
-    private String detectedRegion = ""; // "eu" or "usa"
+    private volatile boolean inspecting = false;
+    private boolean hasCompletedInitialInspect = false;
+    private DiscManager.DiscState currentDisc = DiscManager.DiscState.none();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        detectedRegion = getSharedPreferences("hulk_launcher", MODE_PRIVATE).getString("region", "");
-        File disc = findExistingDisc();
-        String lib = findMatchingGameLibrary();
-        if (disc != null && lib != null && !getIntent().getBooleanExtra("show_launcher", false)) {
-            startGame();
-            return;
-        }
+        launcherLog = new LauncherLog(ApkFileProvider.logFile(this));
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0) ? Build.SUPPORTED_ABIS[0] : "unknown";
+        long freeMb = assetsDir().getUsableSpace() / (1024L * 1024L);
+        launcherLog.startSession(String.format(Locale.US,
+                "Android %s (API %d), abi=%s, cpus=%d, freeStorage=%d MB, toolchain=%s",
+                Build.VERSION.RELEASE, Build.VERSION.SDK_INT, abi,
+                Runtime.getRuntime().availableProcessors(), freeMb, hasBundledToolchain()));
 
         buildUi();
-        refreshStatus();
+        boolean allowAutoLaunch = !getIntent().getBooleanExtra("show_launcher", false);
+        inspectDiscAsync(allowAutoLaunch);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (hasCompletedInitialInspect && !busy && !inspecting) {
+            inspectDiscAsync(false);
+        }
     }
 
     private void buildUi() {
@@ -151,12 +172,33 @@ public class LauncherActivity extends Activity {
 
         root.addView(buttons);
 
+        LinearLayout logButtons = new LinearLayout(this);
+        logButtons.setOrientation(LinearLayout.HORIZONTAL);
+        logButtons.setPadding(0, dp(10), 0, 0);
+
+        saveLogButton = new Button(this);
+        saveLogButton.setText("Save Log (.log)");
+        saveLogButton.setOnClickListener(v -> openSaveLogPicker());
+        logButtons.addView(saveLogButton);
+
+        shareLogButton = new Button(this);
+        shareLogButton.setText("Share Log");
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp3.leftMargin = dp(10);
+        shareLogButton.setLayoutParams(lp3);
+        shareLogButton.setOnClickListener(v -> shareLogFile());
+        logButtons.addView(shareLogButton);
+
+        root.addView(logButtons);
+
         TextView pathInfo = new TextView(this);
         File ext = getExternalFilesDir(null);
-        pathInfo.setText("App storage: " + (ext != null ? ext.getAbsolutePath() : getFilesDir().getAbsolutePath()));
+        pathInfo.setText("App storage: " + (ext != null ? ext.getAbsolutePath() : getFilesDir().getAbsolutePath())
+                + "\nLog file: " + launcherLog.file().getAbsolutePath());
         pathInfo.setTextColor(Color.parseColor("#809084"));
         pathInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        pathInfo.setPadding(0, dp(16), 0, 0);
+        pathInfo.setPadding(0, dp(14), 0, 0);
         root.addView(pathInfo);
 
         scroll.addView(root);
@@ -176,31 +218,71 @@ public class LauncherActivity extends Activity {
         return dir;
     }
 
-    private File findExistingDisc() {
-        File dir = assetsDir();
-        File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (!f.isFile()) continue;
-                String low = f.getName().toLowerCase(Locale.ROOT);
-                if (low.endsWith(".xiso") || low.endsWith(".iso")) return f;
-            }
-        }
-        File xbe = new File(dir, "default.xbe");
-        return xbe.isFile() ? xbe : null;
+    private File xbeCacheDir() {
+        File dir = new File(getFilesDir(), "xbe_cache");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
     }
 
-    private String findMatchingGameLibrary() {
+    private DiscManager.StoredMetadata loadStoredMetadata() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return new DiscManager.StoredMetadata(
+                prefs.getString("disc_name", ""),
+                prefs.getLong("disc_size", 0L),
+                prefs.getLong("disc_mtime", 0L),
+                prefs.getString("xbe_sha1", ""),
+                prefs.getString("region", ""));
+    }
+
+    private void saveStoredMetadata(DiscManager.StoredMetadata meta) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString("disc_name", meta.discName)
+                .putLong("disc_size", meta.discSize)
+                .putLong("disc_mtime", meta.discMtime)
+                .putString("xbe_sha1", meta.xbeSha1)
+                .putString("region", meta.region)
+                .apply();
+    }
+
+    private void inspectDiscAsync(boolean allowAutoLaunch) {
+        if (inspecting || busy) return;
+        inspecting = true;
+        refreshStatus();
+        new Thread(() -> {
+            DiscManager.DiscState state = discManager.inspect(assetsDir(), xbeCacheDir(), loadStoredMetadata());
+            String ext = state.discFile != null ? LauncherLog.classifyDiscExtension(state.discFile.getName()) : "none";
+            String reason = LauncherLog.classifyInspectDetail(state);
+            launcherLog.log("inspect", "status=" + state.status
+                    + " ext=" + ext
+                    + (state.region.isEmpty() ? "" : " region=" + state.region)
+                    + (state.sizeBytes > 0 ? " sizeBytes=" + state.sizeBytes : "")
+                    + (reason.isEmpty() ? "" : " reason=" + reason));
+            if (state.status == DiscManager.Status.READY) {
+                saveStoredMetadata(state.toMetadata());
+            }
+            runOnUiThread(() -> {
+                inspecting = false;
+                hasCompletedInitialInspect = true;
+                currentDisc = state;
+                String lib = findMatchingGameLibrary(state);
+                if (allowAutoLaunch && state.status == DiscManager.Status.READY && lib != null) {
+                    startGame();
+                    return;
+                }
+                refreshStatus();
+            });
+        }, "DiscInspect").start();
+    }
+
+    private String findMatchingGameLibrary(DiscManager.DiscState state) {
         String dir = getApplicationInfo().nativeLibraryDir;
-        if (dir == null) return null;
-        if ("usa".equals(detectedRegion)) {
+        if (dir == null || state == null || state.status != DiscManager.Status.READY) return null;
+        if ("usa".equals(state.region)) {
             return new File(dir, "libHulkRecompiledUSA.so").isFile() ? "libHulkRecompiledUSA.so" : null;
         }
-        if ("eu".equals(detectedRegion)) {
+        if ("eu".equals(state.region)) {
             return new File(dir, "libHulkRecompiled.so").isFile() ? "libHulkRecompiled.so" : null;
         }
-        if (new File(dir, "libHulkRecompiledUSA.so").isFile()) return "libHulkRecompiledUSA.so";
-        if (new File(dir, "libHulkRecompiled.so").isFile()) return "libHulkRecompiled.so";
         return null;
     }
 
@@ -213,18 +295,36 @@ public class LauncherActivity extends Activity {
     }
 
     private void refreshStatus() {
-        File disc = findExistingDisc();
-        if (disc != null) {
-            double mb = disc.length() / (1024.0 * 1024.0);
-            String reg = detectedRegion.isEmpty() ? "" : (" [" + detectedRegion.toUpperCase(Locale.ROOT) + "]");
-            discStatus.setText(String.format(Locale.US, "Disc: Ready (%s%s, %.1f MB)", disc.getName(), reg, mb));
+        boolean ready = currentDisc != null && currentDisc.status == DiscManager.Status.READY;
+        if (inspecting && !hasCompletedInitialInspect) {
+            discStatus.setText("Disc: Checking storage...");
+            discStatus.setTextColor(Color.parseColor("#C8D4CA"));
+        } else if (ready) {
+            double mb = currentDisc.sizeBytes / (1024.0 * 1024.0);
+            String reg = currentDisc.region.toUpperCase(Locale.ROOT);
+            discStatus.setText(String.format(Locale.US, "Disc: Ready (%s [%s], %.1f MB)",
+                    currentDisc.discFile.getName(), reg, mb));
             discStatus.setTextColor(Color.parseColor("#9CFF8E"));
+        } else if (currentDisc != null && currentDisc.status == DiscManager.Status.UNREADABLE) {
+            discStatus.setText("Disc: Unreadable (" + currentDisc.discFile.getName() + ")");
+            discStatus.setTextColor(Color.parseColor("#FF9E80"));
+            if (!busy && !currentDisc.detail.isEmpty()) {
+                progressText.setVisibility(View.VISIBLE);
+                progressText.setText(currentDisc.detail);
+            }
+        } else if (currentDisc != null && currentDisc.status == DiscManager.Status.INVALID) {
+            discStatus.setText("Disc: Invalid (" + currentDisc.discFile.getName() + ")");
+            discStatus.setTextColor(Color.parseColor("#FF9E80"));
+            if (!busy && !currentDisc.detail.isEmpty()) {
+                progressText.setVisibility(View.VISIBLE);
+                progressText.setText(currentDisc.detail);
+            }
         } else {
             discStatus.setText("Disc: Not selected yet");
             discStatus.setTextColor(Color.parseColor("#FFD27D"));
         }
 
-        String lib = findMatchingGameLibrary();
+        String lib = findMatchingGameLibrary(currentDisc);
         if (lib != null) {
             libStatus.setText("Game code: Ready (" + lib + ")");
             libStatus.setTextColor(Color.parseColor("#9CFF8E"));
@@ -236,9 +336,12 @@ public class LauncherActivity extends Activity {
             libStatus.setTextColor(Color.parseColor("#FF9E80"));
         }
 
-        pickButton.setEnabled(!busy);
-        buildButton.setEnabled(!busy && disc != null && hasBundledToolchain() && lib == null);
-        launchButton.setEnabled(!busy && disc != null && lib != null);
+        boolean hasLog = launcherLog != null && launcherLog.hasLog();
+        pickButton.setEnabled(!busy && !inspecting);
+        buildButton.setEnabled(!busy && !inspecting && ready && hasBundledToolchain() && lib == null);
+        launchButton.setEnabled(!busy && !inspecting && ready && lib != null);
+        saveLogButton.setEnabled(!busy && hasLog);
+        shareLogButton.setEnabled(!busy && hasLog);
     }
 
     private void setProgressUi(String text, int permille, boolean indeterminate) {
@@ -252,20 +355,67 @@ public class LauncherActivity extends Activity {
     }
 
     private void openIsoPicker() {
-        if (busy) return;
+        if (busy || inspecting) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
         startActivityForResult(intent, REQ_PICK_ISO);
     }
 
+    private void openSaveLogPicker() {
+        if (busy || launcherLog == null || !launcherLog.hasLog()) return;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, ApkFileProvider.LOG_NAME);
+        startActivityForResult(intent, REQ_EXPORT_LOG);
+    }
+
+    private void shareLogFile() {
+        if (busy || launcherLog == null || !launcherLog.hasLog()) return;
+        try {
+            Intent share = new Intent(Intent.ACTION_SEND);
+            share.setType("text/plain");
+            share.putExtra(Intent.EXTRA_SUBJECT, ApkFileProvider.LOG_NAME);
+            share.putExtra(Intent.EXTRA_STREAM, ApkFileProvider.logUri());
+            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share, "Share launcher log"));
+        } catch (Exception e) {
+            progressText.setVisibility(View.VISIBLE);
+            progressText.setText("Could not open share sheet: " + (e.getMessage() != null ? e.getMessage() : e));
+        }
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_ISO || resultCode != RESULT_OK || data == null || data.getData() == null) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
-        copyIsoAsync(data.getData());
+        if (requestCode == REQ_PICK_ISO) {
+            copyIsoAsync(data.getData());
+        } else if (requestCode == REQ_EXPORT_LOG) {
+            exportLogAsync(data.getData());
+        }
+    }
+
+    private void exportLogAsync(Uri destUri) {
+        new Thread(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(destUri)) {
+                if (out == null) throw new IOException("Could not open destination file");
+                launcherLog.exportTo(out);
+                runOnUiThread(() -> {
+                    progressText.setVisibility(View.VISIBLE);
+                    progressText.setText("Saved launcher log (.log).");
+                });
+            } catch (Exception e) {
+                final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                runOnUiThread(() -> {
+                    progressText.setVisibility(View.VISIBLE);
+                    progressText.setText("Failed to save log: " + msg);
+                });
+            }
+        }, "ExportLog").start();
     }
 
     private void copyIsoAsync(Uri uri) {
@@ -281,84 +431,89 @@ public class LauncherActivity extends Activity {
         } catch (Exception ignored) {
         }
 
-        String safeName = displayName.replaceAll("[^A-Za-z0-9._-]", "_");
-        String low = safeName.toLowerCase(Locale.ROOT);
-        if (!low.endsWith(".xiso") && !low.endsWith(".iso")) safeName = safeName + ".xiso";
-        final String targetName = safeName;
+        final String pickedName = displayName;
         final long expectedBytes = totalBytes;
+        launcherLog.log("import", "start ext=" + LauncherLog.classifyDiscExtension(pickedName)
+                + " expectedBytes=" + expectedBytes);
 
         busy = true;
         refreshStatus();
-        setProgressUi("Copying " + targetName + "...", 0, expectedBytes <= 0);
+        setProgressUi("Checking " + pickedName + "...", 0, true);
+
+        DiscManager.ImportSource source = new DiscManager.ImportSource() {
+            @Override
+            public String displayName() {
+                return pickedName;
+            }
+
+            @Override
+            public long sizeBytes() {
+                return expectedBytes;
+            }
+
+            @Override
+            public DiscManager.SeekableHandle openSeekableChannel() throws IOException {
+                ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+                if (pfd == null) return null;
+                FileInputStream fis = new FileInputStream(pfd.getFileDescriptor());
+                FileChannel ch = fis.getChannel();
+                return new DiscManager.SeekableHandle() {
+                    @Override
+                    public FileChannel channel() {
+                        return ch;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        IOException first = null;
+                        try {
+                            fis.close();
+                        } catch (IOException e) {
+                            first = e;
+                        }
+                        try {
+                            pfd.close();
+                        } catch (IOException e) {
+                            if (first == null) first = e;
+                        }
+                        if (first != null) throw first;
+                    }
+                };
+            }
+
+            @Override
+            public InputStream openInputStream() throws IOException {
+                return getContentResolver().openInputStream(uri);
+            }
+        };
 
         new Thread(() -> {
-            File dir = assetsDir();
-            File tmp = new File(dir, targetName + ".tmp");
-            File dest = new File(dir, targetName);
             try {
-                File[] existing = dir.listFiles();
-                if (existing != null) {
-                    for (File f : existing) {
-                        String n = f.getName().toLowerCase(Locale.ROOT);
-                        if (n.endsWith(".xiso") || n.endsWith(".iso") || n.endsWith(".tmp") || n.equals("default.xbe")) {
-                            f.delete();
-                        }
-                    }
-                }
-
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(tmp)) {
-                    if (in == null) throw new IllegalStateException("Could not open selected file");
-                    byte[] buf = new byte[256 * 1024];
-                    long copied = 0;
-                    long lastUi = 0;
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        copied += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastUi >= 150) {
-                            lastUi = now;
-                            double mb = copied / (1024.0 * 1024.0);
-                            if (expectedBytes > 0) {
-                                int perm = (int) Math.min(1000L, (copied * 1000L) / expectedBytes);
-                                setProgressUi(String.format(Locale.US, "Copying %s: %.1f / %.1f MB",
-                                        targetName, mb, expectedBytes / (1024.0 * 1024.0)), perm, false);
-                            } else {
-                                setProgressUi(String.format(Locale.US, "Copying %s: %.1f MB", targetName, mb), 0, true);
-                            }
-                        }
-                    }
-                    out.flush();
-                }
-
-                if (!tmp.renameTo(dest)) throw new IllegalStateException("Could not finalize " + dest.getName());
-
-                setProgressUi("Checking Xbox disc header & region...", 1000, true);
-                File xbe = new File(dir, "default.xbe");
-                String sha1 = XisoExtractor.extractDefaultXbeAndSha1(dest, xbe);
-                String region = SHA1_USA.equalsIgnoreCase(sha1) ? "usa"
-                        : SHA1_EU.equalsIgnoreCase(sha1) ? "eu" : "";
-                if (region.isEmpty()) {
-                    throw new IllegalStateException("Unrecognized default.xbe SHA-1: " + sha1
-                            + " (expected EU or USA Hulk Ultimate Destruction)");
-                }
-                detectedRegion = region;
-                getSharedPreferences("hulk_launcher", MODE_PRIVATE).edit().putString("region", region).apply();
+                DiscManager.ImportResult result = discManager.importDisc(
+                        assetsDir(), xbeCacheDir(), loadStoredMetadata(), source,
+                        (msg, permille, indeterminate) -> setProgressUi(msg, permille, indeterminate));
+                saveStoredMetadata(result.state.toMetadata());
+                launcherLog.log("import", "ok region=" + result.state.region
+                        + " sizeBytes=" + result.state.sizeBytes + " sha1=" + result.state.xbeSha1);
 
                 runOnUiThread(() -> {
                     busy = false;
+                    currentDisc = result.state;
                     progressBar.setVisibility(View.GONE);
-                    progressText.setText("Imported " + dest.getName() + " (" + region.toUpperCase(Locale.ROOT)
-                            + "). Tap '2. Build Game Code' to compile on-device.");
+                    String regionUpper = result.state.region.toUpperCase(Locale.ROOT);
+                    progressText.setText("Imported " + result.state.discFile.getName()
+                            + " (" + regionUpper + "). Tap '2. Build Game Code' to compile on-device.");
                     refreshStatus();
                 });
             } catch (Exception e) {
-                tmp.delete();
                 final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                launcherLog.log("import", "failed reason=" + LauncherLog.classifyFailureReason(e));
+                DiscManager.DiscState fallback = discManager.inspect(assetsDir(), xbeCacheDir(), loadStoredMetadata());
                 runOnUiThread(() -> {
                     busy = false;
+                    currentDisc = fallback;
                     progressBar.setVisibility(View.GONE);
+                    progressText.setVisibility(View.VISIBLE);
                     progressText.setText("Import failed: " + msg);
                     refreshStatus();
                 });
@@ -367,39 +522,31 @@ public class LauncherActivity extends Activity {
     }
 
     private void startOnDeviceBuild() {
-        if (busy) return;
+        if (busy || inspecting) return;
         busy = true;
         refreshStatus();
         setProgressUi("Preparing on-device compiler...", 0, true);
+        launcherLog.log("build", "start");
 
         new Thread(() -> {
             File work = new File(getFilesDir(), "recomp_work");
             try {
-                File assets = assetsDir();
-                File xbe = new File(assets, "default.xbe");
-                if (!xbe.isFile()) {
-                    File iso = findExistingDisc();
-                    if (iso == null) throw new IllegalStateException("No Xbox ISO found");
-                    setProgressUi("Extracting default.xbe from ISO...", 20, true);
-                    String sha1 = XisoExtractor.extractDefaultXbeAndSha1(iso, xbe);
-                    detectedRegion = SHA1_USA.equalsIgnoreCase(sha1) ? "usa" : "eu";
-                    getSharedPreferences("hulk_launcher", MODE_PRIVATE).edit().putString("region", detectedRegion).apply();
-                } else if (detectedRegion.isEmpty()) {
-                    String sha1 = XisoExtractor.sha1File(xbe);
-                    detectedRegion = SHA1_USA.equalsIgnoreCase(sha1) ? "usa" : "eu";
-                    getSharedPreferences("hulk_launcher", MODE_PRIVATE).edit().putString("region", detectedRegion).apply();
-                }
+                DiscManager.DiscState readyState = discManager.prepareForBuild(
+                        assetsDir(), xbeCacheDir(), loadStoredMetadata());
+                saveStoredMetadata(readyState.toMetadata());
 
-                boolean isUsa = "usa".equals(detectedRegion);
+                File xbe = readyState.xbeFile;
+                boolean isUsa = "usa".equals(readyState.region);
                 String libName = isUsa ? "libHulkRecompiledUSA.so" : "libHulkRecompiled.so";
+                launcherLog.log("build:prepare", "region=" + readyState.region
+                        + " lib=" + libName + " xbeBytes=" + xbe.length());
 
-                // 1. Extract bundled headers, XDK sigs, configs, and debug keystore from APK assets/recomp/
+                // 1. Extract bundled headers, XDK sigs, and configs from APK assets/recomp/
                 setProgressUi("Extracting recompiler configs & headers...", 40, true);
                 File recompDir = new File(getFilesDir(), "recomp");
                 deleteRecursive(recompDir);
                 copyAssetDir("recomp", recompDir);
 
-                // Prepare working tree expected by config/game*.toml (assets/default.xbe or assets/usa/default.xbe)
                 deleteRecursive(work);
                 work.mkdirs();
                 File genDir = new File(work, "generated");
@@ -407,42 +554,40 @@ public class LauncherActivity extends Activity {
                 genDir.mkdirs();
                 objDir.mkdirs();
 
-                // Rewrite config xbe path to point directly at our extracted default.xbe
                 File srcConfig = new File(recompDir, isUsa ? "config/game_usa.toml" : "config/game.toml");
-                File runConfig = new File(work, "game.toml");
-                rewriteConfigXbePath(srcConfig, runConfig, xbe.getAbsolutePath());
+                File xdkDir = new File(recompDir, "xdk");
 
                 String nativeDir = getApplicationInfo().nativeLibraryDir;
                 File xbeRecompBin = new File(nativeDir, "libxbe_recomp.so");
                 File clangBin = new File(nativeDir, "libclang.so");
                 File lldBin = new File(nativeDir, "liblld.so");
 
-                // 2. Run xbe_recomp on-device
+                // 2. Run xbe_recomp on-device: xbe_recomp <config.toml> <xbe_path> <out_dir> --xdk <xdk_dir>
                 setProgressUi("Step 1/4: Recompiling default.xbe to C++...", 80, true);
-                runTool(work, nativeDir, Arrays.asList(
-                        xbeRecompBin.getAbsolutePath(),
-                        runConfig.getAbsolutePath(),
-                        genDir.getAbsolutePath(),
-                        "--xdk", new File(recompDir, "xdk").getAbsolutePath()));
+                List<String> recompCmd = DiscManager.buildRecompCommand(xbeRecompBin, srcConfig, xbe, genDir, xdkDir);
+                runTool("build:recomp", work, nativeDir, recompCmd, true);
 
-                // 3. Compile all generated C++ files with libclang.so (2 parallel workers to keep RAM safe on phones)
-                File[] genFiles = genDir.listFiles((d, name) -> name.endsWith(".cpp"));
-                if (genFiles == null || genFiles.length == 0) {
-                    throw new IllegalStateException("xbe_recomp produced no C++ files");
+                // 3. Compile generated game-code translation units (x86_func_mapping.cpp + x86_recomp.*.cpp;
+                //    excludes host-only code_stubs.cpp).
+                List<File> genFiles = DiscManager.selectGeneratedSources(genDir);
+                if (genFiles.isEmpty()) {
+                    throw new IllegalStateException("xbe_recomp produced no game-code C++ files");
                 }
-                Arrays.sort(genFiles, Comparator.comparingLong(File::length).reversed());
 
                 File incDir = new File(recompDir, "include");
                 File freestandingDir = new File(recompDir, "include/cpu/freestanding");
                 File tablesHeader = new File(recompDir, "hulk-android-tables.h");
 
-                int totalUnits = genFiles.length;
+                int totalUnits = genFiles.size();
                 AtomicInteger completed = new AtomicInteger(0);
                 int workers = Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() / 2));
+                launcherLog.log("build:compile", "units=" + totalUnits + " workers=" + workers);
                 ExecutorService pool = Executors.newFixedThreadPool(workers);
                 List<Future<File>> futures = new ArrayList<>(totalUnits);
 
-                for (File cpp : genFiles) {
+                for (int idx = 0; idx < totalUnits; idx++) {
+                    final File cpp = genFiles.get(idx);
+                    final boolean logCmd = (idx == 0);
                     futures.add(pool.submit(() -> {
                         File obj = new File(objDir, cpp.getName() + ".o");
                         List<String> cmd = new ArrayList<>();
@@ -472,7 +617,7 @@ public class LauncherActivity extends Activity {
                         cmd.add(cpp.getAbsolutePath());
                         cmd.add("-o");
                         cmd.add(obj.getAbsolutePath());
-                        runTool(work, nativeDir, cmd);
+                        runTool("build:compile", work, nativeDir, cmd, logCmd);
                         int done = completed.incrementAndGet();
                         int perm = 100 + (done * 750) / totalUnits;
                         setProgressUi("Step 2/4: Compiling game code (" + done + " / " + totalUnits + ")...", perm, false);
@@ -486,6 +631,7 @@ public class LauncherActivity extends Activity {
                 } finally {
                     pool.shutdownNow();
                 }
+                launcherLog.log("build:compile", "completed " + objs.size() + " object files");
 
                 // 4. Link libHulkRecompiled[USA].so with liblld.so
                 setProgressUi("Step 3/4: Linking " + libName + "...", 880, true);
@@ -497,14 +643,15 @@ public class LauncherActivity extends Activity {
                 }
 
                 File outSo = new File(work, libName);
-                runTool(work, nativeDir, Arrays.asList(
+                runTool("build:link", work, nativeDir, Arrays.asList(
                         lldBin.getAbsolutePath(),
                         "-flavor", "gnu",
                         "-shared",
                         "-z", "max-page-size=16384",
                         "--allow-shlib-undefined",
                         "-o", outSo.getAbsolutePath(),
-                        "@" + rsp.getAbsolutePath()));
+                        "@" + rsp.getAbsolutePath()), true);
+                launcherLog.log("build:link", "linked " + libName + " sizeBytes=" + outSo.length());
 
                 // Clean up intermediate .cpp/.o to reclaim space before repacking APK
                 deleteRecursive(genDir);
@@ -513,13 +660,18 @@ public class LauncherActivity extends Activity {
                 // 5. Repack & sign APK with official apksig v1+v2+v3
                 setProgressUi("Step 4/4: Repacking & signing APK...", 940, true);
                 File baseApk = new File(getApplicationInfo().sourceDir);
-                File keystore = new File(recompDir, "hulk-debug.keystore");
                 File signedApk = ApkFileProvider.apkFile(this);
-                ApkRepacker.repackAndSign(baseApk, outSo, libName, keystore, signedApk);
+                launcherLog.log("build:repack", "repacking and signing APK");
+                try (InputStream key = getAssets().open("preview-signer/key.pk8");
+                     InputStream cert = getAssets().open("preview-signer/cert.der")) {
+                    ApkRepacker.repackAndSign(baseApk, outSo, libName, key, cert, signedApk);
+                }
+                launcherLog.log("build:repack", "signedApkBytes=" + signedApk.length());
                 deleteRecursive(work);
 
                 runOnUiThread(() -> {
                     busy = false;
+                    currentDisc = readyState;
                     progressBar.setVisibility(View.GONE);
                     progressText.setText("Done! Tap 'Update' in the Android installer prompt to finish setup.");
                     refreshStatus();
@@ -528,9 +680,13 @@ public class LauncherActivity extends Activity {
             } catch (Exception e) {
                 deleteRecursive(work);
                 final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                launcherLog.log("build", "failed: " + msg);
+                DiscManager.DiscState refreshed = discManager.inspect(assetsDir(), xbeCacheDir(), loadStoredMetadata());
                 runOnUiThread(() -> {
                     busy = false;
+                    currentDisc = refreshed;
                     progressBar.setVisibility(View.GONE);
+                    progressText.setVisibility(View.VISIBLE);
                     progressText.setText("Build failed: " + msg);
                     refreshStatus();
                 });
@@ -539,13 +695,17 @@ public class LauncherActivity extends Activity {
     }
 
     private void promptApkInstall() {
+        launcherLog.log("install", "prompting PackageInstaller for in-place update");
         Intent install = new Intent(Intent.ACTION_VIEW);
         install.setDataAndType(ApkFileProvider.apkUri(), "application/vnd.android.package-archive");
         install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(install);
     }
 
-    private void runTool(File cwd, String nativeDir, List<String> cmd) throws Exception {
+    private void runTool(String stage, File cwd, String nativeDir, List<String> cmd, boolean logCmd) throws Exception {
+        if (logCmd) {
+            launcherLog.logCommand(stage, cmd);
+        }
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(cwd);
         pb.redirectErrorStream(true);
@@ -561,27 +721,16 @@ public class LauncherActivity extends Activity {
             }
         }
         int code = proc.waitFor();
+        String toolName = new File(cmd.get(0)).getName();
         if (code != 0) {
-            throw new IOException(new File(cmd.get(0)).getName() + " exited " + code + ": " + tail.toString().trim());
-        }
-    }
-
-    private void rewriteConfigXbePath(File src, File dst, String xbePath) throws IOException {
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(src), StandardCharsets.UTF_8))) {
-            String line;
-            boolean replaced = false;
-            while ((line = br.readLine()) != null) {
-                if (!replaced && line.trim().startsWith("path =")) {
-                    out.append("path = \"").append(xbePath.replace("\\", "\\\\")).append("\"\n");
-                    replaced = true;
-                } else {
-                    out.append(line).append('\n');
-                }
+            if (!logCmd) {
+                launcherLog.logCommand(stage, cmd);
             }
+            launcherLog.logToolFailure(stage, toolName, code, tail.toString());
+            throw new IOException(toolName + " exited " + code + ": " + tail.toString().trim());
         }
-        try (FileOutputStream fos = new FileOutputStream(dst)) {
-            fos.write(out.toString().getBytes(StandardCharsets.UTF_8));
+        if (logCmd && "build:recomp".equals(stage) && tail.length() > 0) {
+            launcherLog.log(stage, toolName + " exited 0");
         }
     }
 
@@ -613,6 +762,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void startGame() {
+        launcherLog.log("launch", "starting MainActivity region=" + (currentDisc != null ? currentDisc.region : ""));
         Intent intent = new Intent(this, MainActivity.class);
         startActivity(intent);
         finish();
