@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 2. Validates readability, extracts default.xbe into app-private cache, and strictly verifies EU vs USA SHA-1.
  * 3. Runs bundled ARM64 libxbe_recomp.so -> libclang.so -> liblld.so on-device to compile
  *    libHulkRecompiled[USA].so.
- * 4. Repacks and signs the APK with the compiled library (same debug keystore) and prompts
+ * 4. Repacks and signs the APK with the compiled library (same debug certificate) and prompts
  *    Android's installer to update in-place.
  * 5. Writes a bounded, sanitized plain-text launcher.log that survives failures and can be explicitly
  *    saved or shared by the user.
@@ -541,7 +541,7 @@ public class LauncherActivity extends Activity {
                 launcherLog.log("build:prepare", "region=" + readyState.region
                         + " lib=" + libName + " xbeBytes=" + xbe.length());
 
-                // 1. Extract bundled headers, XDK sigs, configs, and debug keystore from APK assets/recomp/
+                // 1. Extract bundled headers, XDK sigs, and configs from APK assets/recomp/
                 setProgressUi("Extracting recompiler configs & headers...", 40, true);
                 File recompDir = new File(getFilesDir(), "recomp");
                 deleteRecursive(recompDir);
@@ -660,9 +660,12 @@ public class LauncherActivity extends Activity {
                 // 5. Repack & sign APK with official apksig v1+v2+v3
                 setProgressUi("Step 4/4: Repacking & signing APK...", 940, true);
                 File baseApk = new File(getApplicationInfo().sourceDir);
-                File keystore = new File(recompDir, "hulk-debug.keystore");
                 File signedApk = ApkFileProvider.apkFile(this);
-                ApkRepacker.repackAndSign(baseApk, outSo, libName, keystore, signedApk);
+                launcherLog.log("build:repack", "repacking and signing APK");
+                try (InputStream key = getAssets().open("preview-signer/key.pk8");
+                     InputStream cert = getAssets().open("preview-signer/cert.der")) {
+                    ApkRepacker.repackAndSign(baseApk, outSo, libName, key, cert, signedApk);
+                }
                 launcherLog.log("build:repack", "signedApkBytes=" + signedApk.length());
                 deleteRecursive(work);
 

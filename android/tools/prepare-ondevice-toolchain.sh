@@ -4,7 +4,7 @@
 #   2. Fetches Termux aarch64 clang + lld + shared lib deps -> jniLibs/arm64-v8a/libclang.so, liblld.so, lib*.so
 #   3. Normalizes any versioned DT_NEEDED/SONAME (libfoo.so.X -> libfoo.so) via patchelf and verifies
 #      every non-system DT_NEEDED is present in jniLibs/arm64-v8a/.
-#   4. Stages configs, XDK signatures, freestanding CPU headers, tables header, and debug keystore
+#   4. Stages configs, XDK signatures, freestanding CPU headers, and tables header
 #      into assets/recomp/ for on-device compilation and APK self-repacking.
 set -euo pipefail
 
@@ -170,7 +170,7 @@ for path in all_files:
     print(f"  staged {base} ({os.path.getsize(dst) / (1024*1024):.2f} MiB)")
 PY
 
-echo "==> 4/4: Staging configs, XDK signatures, freestanding headers, and keystore into assets/recomp/"
+echo "==> 4/4: Staging configs, XDK signatures, and freestanding headers into assets/recomp/"
 rm -rf "$ASSETS_DIR"
 mkdir -p "$ASSETS_DIR/config" "$ASSETS_DIR/xdk" "$ASSETS_DIR/include/cpu/freestanding"
 cp -f "$REPO_ROOT/config/game.toml" "$ASSETS_DIR/config/game.toml"
@@ -178,7 +178,6 @@ cp -f "$REPO_ROOT/config/game_usa.toml" "$ASSETS_DIR/config/game_usa.toml"
 cp -rf "$REPO_ROOT/sdk/xdk/." "$ASSETS_DIR/xdk/"
 cp -f "$REPO_ROOT/sdk/runtime/cpu/"*.h "$ASSETS_DIR/include/cpu/"
 cp -rf "$REPO_ROOT/sdk/runtime/cpu/freestanding/." "$ASSETS_DIR/include/cpu/freestanding/"
-cp -f "$ANDROID_DIR/app/hulk-debug.keystore" "$ASSETS_DIR/hulk-debug.keystore"
 
 cat > "$ASSETS_DIR/hulk-android-tables.h" <<'EOF'
 #pragma once

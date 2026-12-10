@@ -3,6 +3,7 @@ package org.hulkrecompiled;
 import com.android.apksig.ApkSigner;
 
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -10,14 +11,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
-import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
-import java.util.ArrayList;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.List;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -26,13 +26,24 @@ import java.util.zip.ZipOutputStream;
 /**
  * Repacks the currently installed APK with a freshly compiled {@code lib/arm64-v8a/libHulkRecompiled[USA].so},
  * keeping {@code resources.arsc} and {@code lib/*.so} uncompressed and aligned, then signs with APK Signature
- * Scheme v1+v2+v3 using the bundled debug keystore so Android allows an in-place update.
+ * Scheme v1+v2+v3 using the bundled preview identity so Android allows an in-place update.
  */
 final class ApkRepacker {
     private ApkRepacker() {}
 
-    static void repackAndSign(File baseApk, File gameSo, String soEntryName, File keystoreFile, File signedOut)
-            throws Exception {
+    static void repackAndSign(File baseApk, File gameSo, String soEntryName, InputStream keyDer,
+                              InputStream certDer, File signedOut) throws Exception {
+        ByteArrayOutputStream keyBytes = new ByteArrayOutputStream();
+        byte[] keyBuffer = new byte[4096];
+        int count;
+        while ((count = keyDer.read(keyBuffer)) != -1) {
+            keyBytes.write(keyBuffer, 0, count);
+        }
+        PrivateKey key = KeyFactory.getInstance("RSA").generatePrivate(new PKCS8EncodedKeySpec(keyBytes.toByteArray()));
+        X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(certDer);
+        ApkSigner.SignerConfig signerConfig = new ApkSigner.SignerConfig.Builder("hulkdebug", key,
+                Collections.singletonList(cert)).build();
+
         File unsignedApk = new File(signedOut.getParentFile(), "hulk-repacked-unsigned.apk");
         if (unsignedApk.exists()) unsignedApk.delete();
 
@@ -76,17 +87,6 @@ final class ApkRepacker {
             writeStoredFile(gameSo, targetEntry, cos, zos, 16384, buf);
         }
 
-        // Sign with official Google apksig (v1 + v2 + v3) using the exact same debug keystore as Gradle
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (FileInputStream fis = new FileInputStream(keystoreFile)) {
-            ks.load(fis, "android".toCharArray());
-        }
-        PrivateKey key = (PrivateKey) ks.getKey("hulkdebug", "android".toCharArray());
-        Certificate[] chain = ks.getCertificateChain("hulkdebug");
-        List<X509Certificate> certs = new ArrayList<>();
-        for (Certificate c : chain) certs.add((X509Certificate) c);
-
-        ApkSigner.SignerConfig signerConfig = new ApkSigner.SignerConfig.Builder("hulkdebug", key, certs).build();
         if (signedOut.exists()) signedOut.delete();
         ApkSigner signer = new ApkSigner.Builder(Collections.singletonList(signerConfig))
                 .setInputApk(unsignedApk)

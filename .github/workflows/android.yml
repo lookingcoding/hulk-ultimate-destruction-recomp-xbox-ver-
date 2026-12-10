@@ -271,11 +271,21 @@ jobs:
               echo "the APK has no lib/arm64-v8a/$lib"; exit 1
             fi
           done
-          for asset in assets/recomp/config/game.toml assets/recomp/config/game_usa.toml assets/recomp/hulk-debug.keystore assets/recomp/hulk-android-tables.h; do
+          for asset in assets/recomp/config/game.toml assets/recomp/config/game_usa.toml assets/recomp/hulk-android-tables.h assets/preview-signer/key.pk8 assets/preview-signer/cert.der; do
             if ! printf '%s\n' "$entries" | grep -Fxq "$asset"; then
               echo "the APK has no $asset"; exit 1
             fi
           done
+
+          build_tools=${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools
+          mapfile -t apksigner_jars < <(printf '%s\n' "$build_tools"/*/lib/apksigner.jar | sort -V)
+          apksigner_jar=${apksigner_jars[${#apksigner_jars[@]} - 1]}
+          sign_test="$RUNNER_TEMP/apk-repacker-test"
+          mkdir -p "$sign_test"
+          javac --release 17 -cp "$apksigner_jar" -d "$sign_test" \
+            android/app/src/main/java/org/hulkrecompiled/ApkRepacker.java \
+            android/app/src/test/java/org/hulkrecompiled/ApkRepackerTest.java
+          java -cp "$sign_test:$apksigner_jar" org.hulkrecompiled.ApkRepackerTest "$apk" "$sign_test"
 
           unpack="$RUNNER_TEMP/apk-libs"
           rm -rf "$unpack"; mkdir -p "$unpack"
