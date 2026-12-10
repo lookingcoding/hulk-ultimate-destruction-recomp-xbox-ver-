@@ -250,10 +250,13 @@ public class LauncherActivity extends Activity {
         refreshStatus();
         new Thread(() -> {
             DiscManager.DiscState state = discManager.inspect(assetsDir(), xbeCacheDir(), loadStoredMetadata());
+            String ext = state.discFile != null ? LauncherLog.classifyDiscExtension(state.discFile.getName()) : "none";
+            String reason = LauncherLog.classifyInspectDetail(state);
             launcherLog.log("inspect", "status=" + state.status
+                    + " ext=" + ext
                     + (state.region.isEmpty() ? "" : " region=" + state.region)
                     + (state.sizeBytes > 0 ? " sizeBytes=" + state.sizeBytes : "")
-                    + (state.detail.isEmpty() ? "" : " detail=" + state.detail));
+                    + (reason.isEmpty() ? "" : " reason=" + reason));
             if (state.status == DiscManager.Status.READY) {
                 saveStoredMetadata(state.toMetadata());
             }
@@ -430,7 +433,7 @@ public class LauncherActivity extends Activity {
 
         final String pickedName = displayName;
         final long expectedBytes = totalBytes;
-        launcherLog.log("import", "start sanitizedName=" + DiscManager.sanitizeDiscName(pickedName)
+        launcherLog.log("import", "start ext=" + LauncherLog.classifyDiscExtension(pickedName)
                 + " expectedBytes=" + expectedBytes);
 
         busy = true;
@@ -504,7 +507,7 @@ public class LauncherActivity extends Activity {
                 });
             } catch (Exception e) {
                 final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
-                launcherLog.log("import", "failed: " + msg);
+                launcherLog.log("import", "failed reason=" + LauncherLog.classifyFailureReason(e));
                 DiscManager.DiscState fallback = discManager.inspect(assetsDir(), xbeCacheDir(), loadStoredMetadata());
                 runOnUiThread(() -> {
                     busy = false;

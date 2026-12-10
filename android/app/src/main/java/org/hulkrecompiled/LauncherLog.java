@@ -37,6 +37,8 @@ final class LauncherLog {
             Pattern.compile("/data/data/[^/\\s]+");
     private static final Pattern APP_LIB_PATH =
             Pattern.compile("/data/app/[^\\s]*/lib/arm64");
+    private static final Pattern ASSETS_DISC_PATH =
+            Pattern.compile("assets/[^\\s\"'<>:/\\\\]+\\.(?:xiso|iso)", Pattern.CASE_INSENSITIVE);
 
     private final File logFile;
     private final int maxBytes;
@@ -115,7 +117,64 @@ final class LauncherLog {
         s = DATA_USER_APP_PATH.matcher(s).replaceAll("<app>");
         s = DATA_DATA_APP_PATH.matcher(s).replaceAll("<app>");
         s = APP_LIB_PATH.matcher(s).replaceAll("<native-lib>");
+        s = ASSETS_DISC_PATH.matcher(s).replaceAll("assets/<disc>");
         return s;
+    }
+
+    /** Returns only the disc extension category ("xiso", "iso", or "unknown"), never the filename. */
+    static String classifyDiscExtension(String filename) {
+        if (filename == null) return "unknown";
+        String low = filename.trim().toLowerCase(Locale.ROOT);
+        if (low.endsWith(".xiso") || low.endsWith(".xiso.iso")) return "xiso";
+        if (low.endsWith(".iso")) return "iso";
+        return "unknown";
+    }
+
+    /**
+     * Maps an import/inspect failure to a known reason code without logging raw user filenames, URIs, or paths.
+     */
+    static String classifyFailureReason(Throwable e) {
+        if (e == null) return "unknown_error";
+        String msg = e.getMessage() != null ? e.getMessage() : "";
+        String low = msg.toLowerCase(Locale.ROOT);
+        if (e instanceof XisoExtractor.InvalidXisoException) {
+            if (low.contains("unrecognized default.xbe sha-1")) return "unrecognized_xbe_sha1";
+            if (low.contains("microsoft*xbox*media")) return "invalid_xiso_header";
+            if (low.contains("default.xbe not found")) return "missing_default_xbe";
+            if (low.contains("too small")) return "file_too_small";
+            if (low.contains("root directory")) return "invalid_xiso_root";
+            if (low.contains("extent")) return "invalid_xbe_extent";
+            return "invalid_xiso";
+        }
+        if (e instanceof SecurityException || low.contains("eacces") || low.contains("permission denied")) {
+            return "permission_denied_eacces";
+        }
+        if (low.contains("not enough free storage")) return "insufficient_storage";
+        if (low.contains("enospc") || low.contains("no space left")) return "no_space_left_on_device";
+        if (low.contains("incomplete")) return "incomplete_copy";
+        if (low.contains("changed during copy")) return "source_changed_during_copy";
+        if (low.contains("could not finalize")) return "finalize_disc_failed";
+        if (low.contains("cached default.xbe")) return "activate_xbe_failed";
+        if (low.contains("not readable")) return "staged_file_unreadable";
+        if (e instanceof java.io.FileNotFoundException || low.contains("enoent")) return "file_not_found";
+        return e.getClass().getSimpleName();
+    }
+
+    /** Classifies a {@link DiscManager.DiscState} failure detail to a safe reason code without filenames. */
+    static String classifyInspectDetail(DiscManager.DiscState state) {
+        if (state == null || state.status == DiscManager.Status.READY || state.status == DiscManager.Status.NONE) {
+            return "";
+        }
+        String low = state.detail != null ? state.detail.toLowerCase(Locale.ROOT) : "";
+        if (state.status == DiscManager.Status.UNREADABLE) {
+            if (low.contains("eacces") || low.contains("permission denied")) return "permission_denied_eacces";
+            return "disc_unreadable";
+        }
+        if (low.contains("unrecognized default.xbe sha-1")) return "unrecognized_xbe_sha1";
+        if (low.contains("microsoft*xbox*media")) return "invalid_xiso_header";
+        if (low.contains("default.xbe not found")) return "missing_default_xbe";
+        if (low.contains("too small")) return "file_too_small";
+        return "disc_invalid";
     }
 
     private void appendBounded(byte[] bytes) {

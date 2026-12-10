@@ -42,6 +42,7 @@ public final class DiscManagerTest {
         run("buildRecompCommandContract", () -> testBuildRecompCommandContract(new File(tmpRoot, "t13")));
         run("selectGeneratedSourcesExcludesHostStubs", () -> testSelectGeneratedSourcesExcludesHostStubs(new File(tmpRoot, "t14")));
         run("launcherLogSanitizesBoundsAndExports", () -> testLauncherLogSanitizesBoundsAndExports(new File(tmpRoot, "t15")));
+        run("launcherLogExcludesIdentifyingFilenamesAcrossImportAndInspect", () -> testLauncherLogExcludesIdentifyingFilenamesAcrossImportAndInspect(new File(tmpRoot, "t16")));
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
@@ -591,6 +592,57 @@ public final class DiscManagerTest {
         String bounded = new String(Files.readAllBytes(logFile.toPath()), StandardCharsets.UTF_8);
         assertTrue(bounded.contains("earlier launcher log trimmed"), "Trim marker present after rotation");
         assertTrue(bounded.contains("unit 119"), "Most recent diagnostic lines preserved");
+    }
+
+    private static void testLauncherLogExcludesIdentifyingFilenamesAcrossImportAndInspect(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        assets.mkdirs();
+
+        String identifyingName = "Alice_Smith_alice@private-corp.com_SecretBackup.xiso.iso";
+        assertEquals("xiso", LauncherLog.classifyDiscExtension(identifyingName), "Classify .xiso.iso");
+        assertEquals("iso", LauncherLog.classifyDiscExtension("Bob_Private_Backup.iso"), "Classify .iso");
+        assertEquals("unknown", LauncherLog.classifyDiscExtension("Charlie_Notes.bin"), "Classify unknown ext");
+
+        File logFile = new File(dir, "logs/launcher.log");
+        LauncherLog log = new LauncherLog(logFile);
+        log.startSession("Android 13 (API 33), abi=arm64-v8a");
+
+        // Simulate LauncherActivity import start + failure logging (no filename, only ext + expectedBytes + reason code).
+        log.log("import", "start ext=" + LauncherLog.classifyDiscExtension(identifyingName) + " expectedBytes=2447180800");
+        IOException eaccesEx = new IOException(
+                "content://com.android.externalstorage.documents/document/primary%3A" + identifyingName + ": open failed: EACCES (Permission denied)");
+        log.log("import", "failed reason=" + LauncherLog.classifyFailureReason(eaccesEx));
+        XisoExtractor.InvalidXisoException badHdrEx = new XisoExtractor.InvalidXisoException(
+                "Not a valid Xbox XISO image (MICROSOFT*XBOX*MEDIA header not found)");
+        log.log("import", "failed reason=" + LauncherLog.classifyFailureReason(badHdrEx));
+
+        // Simulate LauncherActivity inspect logging on an unreadable legacy file with an identifying filename.
+        File legacyIso = new File(assets, identifyingName);
+        Files.write(legacyIso.toPath(), "DUMMY".getBytes(StandardCharsets.US_ASCII));
+        DiscManager mgr = new DiscManager(
+                f -> f.getAbsolutePath() + ": open failed: EACCES (Permission denied)",
+                DiscManager.RETAIL_REGION_MATCHER);
+        DiscManager.DiscState st = mgr.inspect(assets, xbeCache, null);
+        log.log("inspect", "status=" + st.status
+                + " ext=" + LauncherLog.classifyDiscExtension(st.discFile.getName())
+                + " sizeBytes=" + st.sizeBytes
+                + " reason=" + LauncherLog.classifyInspectDetail(st));
+
+        java.io.ByteArrayOutputStream exported = new java.io.ByteArrayOutputStream();
+        log.exportTo(exported);
+        String text = new String(exported.toByteArray(), StandardCharsets.UTF_8);
+
+        assertTrue(!text.contains("Alice"), "Must not leak identifying first name");
+        assertTrue(!text.contains("Smith"), "Must not leak identifying last name");
+        assertTrue(!text.contains("private-corp"), "Must not leak identifying domain");
+        assertTrue(!text.contains("SecretBackup"), "Must not leak identifying filename stem");
+        assertTrue(!text.contains("content://"), "Must not leak content URI");
+        assertTrue(text.contains("ext=xiso expectedBytes=2447180800"), "Should keep extension and byte count");
+        assertTrue(text.contains("failed reason=permission_denied_eacces"), "Should keep EACCES failure code");
+        assertTrue(text.contains("failed reason=invalid_xiso_header"), "Should keep invalid XISO header failure code");
+        assertTrue(text.contains("status=UNREADABLE ext=xiso"), "Should keep inspect status and extension");
     }
 
     private static File writeSaveFixture(File dir) throws IOException {
