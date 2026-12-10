@@ -14,7 +14,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Standalone JVM test suite for {@link DiscManager} and {@link XisoExtractor}.
@@ -29,11 +28,17 @@ public final class DiscManagerTest {
 
         run("retailSha1StrictMatching", () -> testRetailSha1StrictMatching());
         run("normalPickerImportAndBuildPrep", () -> testNormalPickerImportAndBuildPrep(new File(tmpRoot, "t1")));
-        run("reuseIdenticalDiscNoDuplicateCopy", () -> testReuseIdenticalDiscNoDuplicateCopy(new File(tmpRoot, "t2")));
-        run("unreadableLegacyFileEaccesAndRecovery", () -> testUnreadableLegacyFileEaccesAndRecovery(new File(tmpRoot, "t3")));
-        run("failedReplacementPreservesValidDiscAndSaves", () -> testFailedReplacementPreservesValidDiscAndSaves(new File(tmpRoot, "t4")));
-        run("unknownImageRejectedAcrossAllEntryPaths", () -> testUnknownImageRejectedAcrossAllEntryPaths(new File(tmpRoot, "t5")));
-        run("strayPreviewXbeCleanedAndLooseGamePreserved", () -> testStrayPreviewXbeCleanedAndLooseGamePreserved(new File(tmpRoot, "t6")));
+        run("sameXbeHashDifferentDiscStillStagesAndVerifies", () -> testSameXbeHashDifferentDiscStillStagesAndVerifies(new File(tmpRoot, "t2")));
+        run("insufficientSpacePreservesWorkingDiscXbeAndSaves", () -> testInsufficientSpacePreservesWorkingDiscXbeAndSaves(new File(tmpRoot, "t3")));
+        run("shortSecondReadAfterSuccessfulPreflightRejected", () -> testShortSecondReadAfterSuccessfulPreflightRejected(new File(tmpRoot, "t4")));
+        run("changedSecondReadAfterSuccessfulPreflightRejected", () -> testChangedSecondReadAfterSuccessfulPreflightRejected(new File(tmpRoot, "t5")));
+        run("failurePromotingDiscPreservesWorkingPairAndSaves", () -> testFailurePromotingDiscPreservesWorkingPairAndSaves(new File(tmpRoot, "t6")));
+        run("failurePromotingExecutableRollsBackDiscAndPreservesWorkingPair", () -> testFailurePromotingExecutableRollsBackDiscAndPreservesWorkingPair(new File(tmpRoot, "t7")));
+        run("unrelatedFilesInAssetsAreNotBroadlyDeleted", () -> testUnrelatedFilesInAssetsAreNotBroadlyDeleted(new File(tmpRoot, "t8")));
+        run("unreadableLegacyFileEaccesAndRecovery", () -> testUnreadableLegacyFileEaccesAndRecovery(new File(tmpRoot, "t9")));
+        run("failedReplacementPreservesValidDiscAndSaves", () -> testFailedReplacementPreservesValidDiscAndSaves(new File(tmpRoot, "t10")));
+        run("unknownImageRejectedAcrossAllEntryPaths", () -> testUnknownImageRejectedAcrossAllEntryPaths(new File(tmpRoot, "t11")));
+        run("strayPreviewXbeCleanedAndLooseGamePreserved", () -> testStrayPreviewXbeCleanedAndLooseGamePreserved(new File(tmpRoot, "t12")));
 
         System.out.println("ALL " + passed + " TESTS PASSED");
     }
@@ -67,7 +72,7 @@ public final class DiscManagerTest {
 
         byte[] usaXbe = "FAKE_USA_XBE_PAYLOAD_V1".getBytes(StandardCharsets.US_ASCII);
         String usaSha1 = sha1(usaXbe);
-        writeSyntheticXiso(srcIso, usaXbe);
+        writeSyntheticXiso(srcIso, usaXbe, 0);
 
         DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, sha -> usaSha1.equalsIgnoreCase(sha) ? "usa" : "");
 
@@ -93,42 +98,272 @@ public final class DiscManagerTest {
         assertEquals(usaSha1, XisoExtractor.sha1File(buildReady.xbeFile), "Cached default.xbe matches SHA-1");
     }
 
-    private static void testReuseIdenticalDiscNoDuplicateCopy(File dir) throws Exception {
+    private static void testSameXbeHashDifferentDiscStillStagesAndVerifies(File dir) throws Exception {
         deleteRecursive(dir);
         File assets = new File(dir, "assets");
         File xbeCache = new File(dir, "xbe_cache");
-        File srcIso = new File(dir, "Hulk (EU).xiso");
+        File isoA = new File(dir, "Hulk_A.xiso");
+        File isoB = new File(dir, "Hulk_B.xiso");
 
-        byte[] euXbe = "FAKE_EU_XBE_PAYLOAD_V1".getBytes(StandardCharsets.US_ASCII);
+        // Same default.xbe SHA-1 and same file size, but different trailing disc payload bytes!
+        byte[] euXbe = "SAME_EU_XBE_DIFFERENT_DISC_DATA".getBytes(StandardCharsets.US_ASCII);
         String euSha1 = sha1(euXbe);
-        writeSyntheticXiso(srcIso, euXbe);
+        writeSyntheticXiso(isoA, euXbe, 0x11);
+        writeSyntheticXiso(isoB, euXbe, 0x22);
+        assertEquals(isoA.length(), isoB.length(), "Same file size");
 
         DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, sha -> euSha1.equalsIgnoreCase(sha) ? "eu" : "");
-        DiscManager.ImportResult first = mgr.importDisc(assets, xbeCache, null, fileImportSource(srcIso, true), null);
-        assertTrue(!first.reusedExisting, "First import copies");
+        DiscManager.ImportResult first = mgr.importDisc(assets, xbeCache, null, fileImportSource(isoA, true), null);
+        DiscManager.ImportResult second = mgr.importDisc(assets, xbeCache, first.state.toMetadata(), fileImportSource(isoB, true), null);
 
-        // Re-picking the exact same disc must NOT openInputStream() or duplicate the file.
-        AtomicBoolean streamOpened = new AtomicBoolean(false);
-        DiscManager.ImportSource sameSource = new DiscManager.ImportSource() {
-            @Override public String displayName() { return srcIso.getName(); }
-            @Override public long sizeBytes() { return srcIso.length(); }
+        assertTrue(!second.reusedExisting, "Must not assume two discs match from default.xbe SHA-1 alone");
+        assertEquals(DiscManager.Status.READY, second.state.status, "Replacement disc READY");
+        byte[] stagedBytes = Files.readAllBytes(second.state.discFile.toPath());
+        assertEquals((byte) 0x22, stagedBytes[stagedBytes.length - 1], "New disc payload must actually be staged");
+        assertTrue(!first.state.discFile.exists(), "Previous active disc cleaned up after activation");
+    }
+
+    private static void testInsufficientSpacePreservesWorkingDiscXbeAndSaves(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        File saveFile = writeSaveFixture(dir);
+
+        byte[] usaXbe = "WORKING_USA_DISC_LOW_SPACE".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "REPLACEMENT_EU_DISC_LOW_SPACE".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager initialMgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+        DiscManager.ImportResult initial = initialMgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
+
+        // Simulate low storage: only 10 MB free (less than disc size + 64 MB headroom).
+        DiscManager lowSpaceMgr = new DiscManager(
+                DiscManager.DEFAULT_READ_PROBE, matcher, d -> 10L * 1024L * 1024L, DiscManager.DEFAULT_FILE_MOVER);
+
+        IOException thrown = null;
+        try {
+            lowSpaceMgr.importDisc(assets, xbeCache, savedMeta, fileImportSource(euSrc, true), null);
+        } catch (IOException e) {
+            thrown = e;
+        }
+        assertTrue(thrown != null, "Insufficient space must fail");
+        assertTrue(thrown.getMessage().contains("Not enough free storage"), "Error should explain space needed");
+        assertTrue(thrown.getMessage().contains("kept intact"), "Error should confirm working copy was kept");
+
+        verifyWorkingPairAndSaveIntact(initialMgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
+    }
+
+    private static void testShortSecondReadAfterSuccessfulPreflightRejected(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        File saveFile = writeSaveFixture(dir);
+
+        byte[] usaXbe = "WORKING_USA_BEFORE_SHORT_READ".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "PREFLIGHT_OK_TRUNCATED_COPY".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+        DiscManager.ImportResult initial = mgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
+
+        // Preflight channel serves full valid EU XISO, but openInputStream() returns only half the bytes (truncated).
+        byte[] fullEuBytes = Files.readAllBytes(euSrc.toPath());
+        byte[] truncated = new byte[fullEuBytes.length / 2];
+        System.arraycopy(fullEuBytes, 0, truncated, 0, truncated.length);
+
+        DiscManager.ImportSource shortSecondRead = new DiscManager.ImportSource() {
+            @Override public String displayName() { return euSrc.getName(); }
+            @Override public long sizeBytes() { return fullEuBytes.length; }
             @Override public DiscManager.SeekableHandle openSeekableChannel() throws IOException {
-                RandomAccessFile raf = new RandomAccessFile(srcIso, "r");
+                RandomAccessFile raf = new RandomAccessFile(euSrc, "r");
+                return new DiscManager.SeekableHandle() {
+                    @Override public FileChannel channel() { return raf.getChannel(); }
+                    @Override public void close() throws IOException { raf.close(); }
+                };
+            }
+            @Override public InputStream openInputStream() {
+                return new ByteArrayInputStream(truncated);
+            }
+        };
+
+        IOException thrown = null;
+        try {
+            mgr.importDisc(assets, xbeCache, savedMeta, shortSecondRead, null);
+        } catch (IOException e) {
+            thrown = e;
+        }
+        assertTrue(thrown != null, "Short second read after successful preflight must be rejected");
+        assertTrue(thrown.getMessage().contains("incomplete"), "Error should mention incomplete copy");
+        assertNoTempFiles(assets);
+        verifyWorkingPairAndSaveIntact(mgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
+    }
+
+    private static void testChangedSecondReadAfterSuccessfulPreflightRejected(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        File saveFile = writeSaveFixture(dir);
+
+        byte[] usaXbe = "WORKING_USA_BEFORE_CHANGED_READ".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "PREFLIGHT_EU_EXPECTED".getBytes(StandardCharsets.US_ASCII);
+        byte[] swappedXbe = "SWAPPED_DIFFERENT_XBE".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        File swappedSrc = new File(dir, "hulk_swapped.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+        writeSyntheticXiso(swappedSrc, swappedXbe, 0x03);
+        assertEquals(euSrc.length(), swappedSrc.length(), "Same length to test content verification");
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+        DiscManager.ImportResult initial = mgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
+
+        // Preflight reads valid euSrc, but openInputStream() streams swappedSrc (unrecognized XBE of same size).
+        DiscManager.ImportSource swappedSecondRead = new DiscManager.ImportSource() {
+            @Override public String displayName() { return euSrc.getName(); }
+            @Override public long sizeBytes() { return euSrc.length(); }
+            @Override public DiscManager.SeekableHandle openSeekableChannel() throws IOException {
+                RandomAccessFile raf = new RandomAccessFile(euSrc, "r");
                 return new DiscManager.SeekableHandle() {
                     @Override public FileChannel channel() { return raf.getChannel(); }
                     @Override public void close() throws IOException { raf.close(); }
                 };
             }
             @Override public InputStream openInputStream() throws IOException {
-                streamOpened.set(true);
-                return new FileInputStream(srcIso);
+                return new FileInputStream(swappedSrc);
             }
         };
 
-        DiscManager.ImportResult second = mgr.importDisc(assets, xbeCache, first.state.toMetadata(), sameSource, null);
-        assertTrue(second.reusedExisting, "Identical disc should be reused without copying");
-        assertTrue(!streamOpened.get(), "Must not stream-copy an already-present identical disc");
-        assertEquals(first.state.discFile.getAbsolutePath(), second.state.discFile.getAbsolutePath(), "Same staged file path");
+        assertThrows(() -> mgr.importDisc(assets, xbeCache, savedMeta, swappedSecondRead, null),
+                "Changed second read after preflight must be rejected");
+        assertNoTempFiles(assets);
+        verifyWorkingPairAndSaveIntact(mgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
+    }
+
+    private static void testFailurePromotingDiscPreservesWorkingPairAndSaves(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        File saveFile = writeSaveFixture(dir);
+
+        byte[] usaXbe = "WORKING_USA_DISC_PROMOTE_FAIL".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "REPLACEMENT_EU_DISC_PROMOTE_FAIL".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager normalMgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+        DiscManager.ImportResult initial = normalMgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
+
+        // Fail specifically when promoting tmpIso -> dest.
+        DiscManager.FileMover failDiscPromote = (src, dst) -> {
+            if (src.getName().endsWith(".importing.tmp")) return false;
+            return src.renameTo(dst);
+        };
+        DiscManager failingMgr = new DiscManager(
+                DiscManager.DEFAULT_READ_PROBE, matcher, DiscManager.DEFAULT_FREE_SPACE_PROBE, failDiscPromote);
+
+        assertThrows(() -> failingMgr.importDisc(assets, xbeCache, savedMeta, fileImportSource(euSrc, true), null),
+                "Failure promoting disc must throw");
+        assertNoTempFiles(assets);
+        verifyWorkingPairAndSaveIntact(normalMgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
+    }
+
+    private static void testFailurePromotingExecutableRollsBackDiscAndPreservesWorkingPair(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        File saveFile = writeSaveFixture(dir);
+
+        byte[] usaXbe = "WORKING_USA_XBE_PROMOTE_FAIL".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "REPLACEMENT_EU_XBE_PROMOTE_FAIL".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager normalMgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+        DiscManager.ImportResult initial = normalMgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
+
+        // Let disc promote succeed AND backup succeed, then fail specifically on default.xbe.staging -> default.xbe.
+        DiscManager.FileMover failXbePromote = (src, dst) -> {
+            if (src.getName().equals("default.xbe.staging") && dst.getName().equals("default.xbe")) return false;
+            return src.renameTo(dst);
+        };
+        DiscManager failingMgr = new DiscManager(
+                DiscManager.DEFAULT_READ_PROBE, matcher, DiscManager.DEFAULT_FREE_SPACE_PROBE, failXbePromote);
+
+        assertThrows(() -> failingMgr.importDisc(assets, xbeCache, savedMeta, fileImportSource(euSrc, true), null),
+                "Failure promoting cached executable must throw");
+        assertNoTempFiles(assets);
+        assertTrue(!new File(assets, "hulk_eu.xiso").exists(), "Rolled-back replacement disc must be removed");
+        assertTrue(!new File(xbeCache, "default.xbe.prev.bak").exists(), "Backup XBE must be restored, not left behind");
+        verifyWorkingPairAndSaveIntact(normalMgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
+    }
+
+    private static void testUnrelatedFilesInAssetsAreNotBroadlyDeleted(File dir) throws Exception {
+        deleteRecursive(dir);
+        File assets = new File(dir, "assets");
+        File xbeCache = new File(dir, "xbe_cache");
+        assets.mkdirs();
+
+        File unrelatedIso = new File(assets, "zzz_unrelated_backup.iso");
+        File unrelatedTmp = new File(assets, "user_notes.tmp");
+        Files.write(unrelatedIso.toPath(), "UNRELATED_ISO_CONTENT".getBytes(StandardCharsets.US_ASCII));
+        Files.write(unrelatedTmp.toPath(), "UNRELATED_TMP_CONTENT".getBytes(StandardCharsets.US_ASCII));
+
+        byte[] usaXbe = "USA_XBE_UNRELATED_TEST".getBytes(StandardCharsets.US_ASCII);
+        byte[] euXbe = "EU_XBE_UNRELATED_TEST".getBytes(StandardCharsets.US_ASCII);
+        String usaSha1 = sha1(usaXbe);
+        String euSha1 = sha1(euXbe);
+        File usaSrc = new File(dir, "hulk_usa.xiso");
+        File euSrc = new File(dir, "hulk_eu.xiso");
+        writeSyntheticXiso(usaSrc, usaXbe, 0x01);
+        writeSyntheticXiso(euSrc, euXbe, 0x02);
+
+        DiscManager.RegionMatcher matcher = sha -> usaSha1.equalsIgnoreCase(sha) ? "usa"
+                : euSha1.equalsIgnoreCase(sha) ? "eu" : "";
+        DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, matcher);
+
+        DiscManager.ImportResult r1 = mgr.importDisc(assets, xbeCache, null, fileImportSource(usaSrc, true), null);
+        DiscManager.ImportResult r2 = mgr.importDisc(assets, xbeCache, r1.state.toMetadata(), fileImportSource(euSrc, true), null);
+
+        assertEquals(DiscManager.Status.READY, r2.state.status, "Replacement READY");
+        assertTrue(!r1.state.discFile.exists(), "Previous active disc replaced");
+        assertTrue(unrelatedIso.isFile(), "Unrelated .iso file must NOT be broadly deleted");
+        assertTrue(unrelatedTmp.isFile(), "Unrelated .tmp file must NOT be broadly deleted");
     }
 
     private static void testUnreadableLegacyFileEaccesAndRecovery(File dir) throws Exception {
@@ -142,7 +377,7 @@ public final class DiscManagerTest {
         File legacyIso = new File(assets, "The Incredible Hulk - Ultimate Destruction (USA, Asia).xiso.iso");
         byte[] usaXbe = "FAKE_USA_XBE_EACCES_TEST".getBytes(StandardCharsets.US_ASCII);
         String usaSha1 = sha1(usaXbe);
-        writeSyntheticXiso(legacyIso, usaXbe);
+        writeSyntheticXiso(legacyIso, usaXbe, 0x01);
 
         DiscManager.ReadProbe eaccesForLegacy = f -> {
             if (f != null && f.getName().equals(legacyIso.getName())) {
@@ -167,14 +402,14 @@ public final class DiscManagerTest {
 
         // Now user picks the ISO via SAF picker; app imports a readable app-owned copy.
         File externalSrc = new File(dir, "The Incredible Hulk - Ultimate Destruction (USA, Asia).xiso.iso");
-        writeSyntheticXiso(externalSrc, usaXbe);
+        writeSyntheticXiso(externalSrc, usaXbe, 0x01);
         DiscManager.ImportResult imported = mgr.importDisc(assets, xbeCache, null, fileImportSource(externalSrc, true), null);
         assertEquals(DiscManager.Status.READY, imported.state.status, "Imported app-owned copy is READY");
         assertEquals("usa", imported.state.region, "Imported region is USA");
 
-        // Even if the unreadable legacy file is still sitting beside the new readable copy (e.g. undeletable),
+        // Even with the unreadable legacy file still present beside the new readable copy,
         // inspect() and prepareForBuild() must select the readable copy!
-        writeSyntheticXiso(legacyIso, usaXbe);
+        assertTrue(legacyIso.isFile(), "Unreadable legacy file untouched");
         DiscManager.DiscState afterBoth = mgr.inspect(assets, xbeCache, imported.state.toMetadata());
         assertEquals(DiscManager.Status.READY, afterBoth.status, "Readable imported copy beats unreadable legacy file");
         assertEquals(imported.state.discFile.getName(), afterBoth.discFile.getName(), "Selected readable imported copy");
@@ -184,19 +419,16 @@ public final class DiscManagerTest {
         deleteRecursive(dir);
         File assets = new File(dir, "assets");
         File xbeCache = new File(dir, "xbe_cache");
-        File saveFile = new File(dir, "hdd/E/UDATA/56550039/save.dat");
-        saveFile.getParentFile().mkdirs();
-        Files.write(saveFile.toPath(), "USER_SAVE_DATA".getBytes(StandardCharsets.US_ASCII));
+        File saveFile = writeSaveFixture(dir);
 
         byte[] usaXbe = "VALID_USA_DISC_KEEP_ME".getBytes(StandardCharsets.US_ASCII);
         String usaSha1 = sha1(usaXbe);
         File validSrc = new File(dir, "hulk_usa.xiso");
-        writeSyntheticXiso(validSrc, usaXbe);
+        writeSyntheticXiso(validSrc, usaXbe, 0x01);
 
         DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, sha -> usaSha1.equalsIgnoreCase(sha) ? "usa" : "");
         DiscManager.ImportResult initial = mgr.importDisc(assets, xbeCache, null, fileImportSource(validSrc, true), null);
         DiscManager.StoredMetadata savedMeta = initial.state.toMetadata();
-        long originalLen = initial.state.discFile.length();
 
         // 1. Replacement with non-XISO garbage (seekable) -> fails before copy, preserves original.
         File badFile = new File(dir, "not_an_xbox_iso.iso");
@@ -206,7 +438,7 @@ public final class DiscManagerTest {
 
         // 2. Replacement with valid XISO but unknown default.xbe SHA-1 (seekable) -> fails, preserves original.
         File unknownIso = new File(dir, "other_xbox_game.xiso");
-        writeSyntheticXiso(unknownIso, "SOME_OTHER_GAME_XBE".getBytes(StandardCharsets.US_ASCII));
+        writeSyntheticXiso(unknownIso, "SOME_OTHER_GAME_XBE".getBytes(StandardCharsets.US_ASCII), 0x02);
         assertThrows(() -> mgr.importDisc(assets, xbeCache, savedMeta, fileImportSource(unknownIso, true), null),
                 "Unknown SHA-1 ISO must fail");
 
@@ -232,17 +464,8 @@ public final class DiscManagerTest {
         assertThrows(() -> mgr.importDisc(assets, xbeCache, savedMeta, fileImportSource(unknownIso, false), null),
                 "Non-seekable unknown SHA-1 ISO must fail");
 
-        // Verify original valid disc, cached xbe, and user save are 100% preserved and no .tmp remains!
-        assertTrue(initial.state.discFile.isFile(), "Original disc must still exist");
-        assertEquals(originalLen, initial.state.discFile.length(), "Original disc length unchanged");
-        assertTrue(saveFile.isFile(), "User save must be untouched");
-        assertEquals("USER_SAVE_DATA", new String(Files.readAllBytes(saveFile.toPath()), StandardCharsets.US_ASCII), "Save content untouched");
-        for (File f : assets.listFiles()) {
-            assertTrue(!f.getName().endsWith(".tmp"), "No leftover .tmp file: " + f.getName());
-        }
-        DiscManager.DiscState stillReady = mgr.prepareForBuild(assets, xbeCache, savedMeta);
-        assertEquals(DiscManager.Status.READY, stillReady.status, "Original disc still READY after failed replacements");
-        assertEquals("usa", stillReady.region, "Original region preserved");
+        assertNoTempFiles(assets);
+        verifyWorkingPairAndSaveIntact(mgr, assets, xbeCache, savedMeta, initial.state.discFile, usaSha1, "usa", saveFile);
     }
 
     private static void testUnknownImageRejectedAcrossAllEntryPaths(File dir) throws Exception {
@@ -251,9 +474,8 @@ public final class DiscManagerTest {
         File xbeCache = new File(dir, "xbe_cache");
         assets.mkdirs();
 
-        // Manually placed readable XISO with an unknown default.xbe SHA-1.
         File unknownIso = new File(assets, "unknown_game.xiso");
-        writeSyntheticXiso(unknownIso, "NOT_HULK_AT_ALL".getBytes(StandardCharsets.US_ASCII));
+        writeSyntheticXiso(unknownIso, "NOT_HULK_AT_ALL".getBytes(StandardCharsets.US_ASCII), 0x00);
 
         DiscManager mgr = new DiscManager(); // uses real retail EU/USA SHA-1s
         DiscManager.DiscState isoState = mgr.inspect(assets, xbeCache, null);
@@ -261,7 +483,6 @@ public final class DiscManagerTest {
         assertTrue(isoState.detail.contains("Unrecognized default.xbe SHA-1"), "Should mention unrecognized SHA-1");
         assertThrows(() -> mgr.prepareForBuild(assets, xbeCache, null), "prepareForBuild must reject unknown XISO");
 
-        // Loose default.xbe with unknown SHA-1.
         unknownIso.delete();
         Files.write(new File(assets, "default.xbe").toPath(), "NOT_HULK_LOOSE_XBE".getBytes(StandardCharsets.US_ASCII));
         DiscManager.DiscState xbeState = mgr.inspect(assets, xbeCache, null);
@@ -279,9 +500,8 @@ public final class DiscManagerTest {
         String euSha1 = sha1(euXbe);
         DiscManager mgr = new DiscManager(DiscManager.DEFAULT_READ_PROBE, sha -> euSha1.equalsIgnoreCase(sha) ? "eu" : "");
 
-        // Case A: ISO + stray preview assets/default.xbe (no .rcf files) -> stray assets/default.xbe cleaned.
         File iso = new File(assets, "hulk_eu.xiso");
-        writeSyntheticXiso(iso, euXbe);
+        writeSyntheticXiso(iso, euXbe, 0x00);
         File strayXbe = new File(assets, "default.xbe");
         Files.write(strayXbe.toPath(), euXbe);
 
@@ -289,7 +509,6 @@ public final class DiscManagerTest {
         assertEquals(DiscManager.Status.READY, s1.status, "ISO with stray preview XBE is READY");
         assertTrue(!strayXbe.exists(), "Stray preview assets/default.xbe removed so game_files.cpp mounts ISO");
 
-        // Case B: Genuine loose extracted game (assets/default.xbe + assets/misc.rcf, no ISO) -> preserved.
         iso.delete();
         Files.write(strayXbe.toPath(), euXbe);
         File rcf = new File(assets, "misc.rcf");
@@ -298,6 +517,34 @@ public final class DiscManagerTest {
         DiscManager.DiscState s2 = mgr.inspect(assets, xbeCache, null);
         assertEquals(DiscManager.Status.READY, s2.status, "Genuine loose extracted game is READY");
         assertTrue(strayXbe.isFile() && rcf.isFile(), "Loose extracted game files preserved");
+    }
+
+    private static File writeSaveFixture(File dir) throws IOException {
+        File saveFile = new File(dir, "hdd/E/UDATA/56550039/save.dat");
+        saveFile.getParentFile().mkdirs();
+        Files.write(saveFile.toPath(), "USER_SAVE_DATA".getBytes(StandardCharsets.US_ASCII));
+        return saveFile;
+    }
+
+    private static void verifyWorkingPairAndSaveIntact(
+            DiscManager mgr, File assets, File xbeCache, DiscManager.StoredMetadata savedMeta,
+            File expectedDisc, String expectedSha1, String expectedRegion, File saveFile) throws Exception {
+        assertTrue(expectedDisc.isFile(), "Original disc must still exist");
+        assertTrue(saveFile.isFile(), "User save must be untouched");
+        assertEquals("USER_SAVE_DATA", new String(Files.readAllBytes(saveFile.toPath()), StandardCharsets.US_ASCII), "Save content untouched");
+        DiscManager.DiscState ready = mgr.prepareForBuild(assets, xbeCache, savedMeta);
+        assertEquals(DiscManager.Status.READY, ready.status, "Original disc still READY");
+        assertEquals(expectedDisc.getName(), ready.discFile.getName(), "Original disc still active");
+        assertEquals(expectedRegion, ready.region, "Original region preserved");
+        assertEquals(expectedSha1, XisoExtractor.sha1File(ready.xbeFile), "Original cached default.xbe intact");
+    }
+
+    private static void assertNoTempFiles(File assets) {
+        File[] files = assets.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            assertTrue(!f.getName().endsWith(".importing.tmp"), "No leftover .importing.tmp file: " + f.getName());
+        }
     }
 
     private static DiscManager.ImportSource fileImportSource(File file, boolean seekable) {
@@ -318,15 +565,14 @@ public final class DiscManagerTest {
         };
     }
 
-    /** Builds a minimal valid Xbox XISO image containing {@code default.xbe} at sector 34. */
-    private static void writeSyntheticXiso(File out, byte[] xbeBytes) throws IOException {
+    /** Builds a minimal valid Xbox XISO image containing {@code default.xbe} at a non-root BST offset. */
+    private static void writeSyntheticXiso(File out, byte[] xbeBytes, int markerByte) throws IOException {
         int sectorSize = 2048;
         int rootSector = 33;
         int xbeSector = 34;
         int xbeSectors = Math.max(1, (xbeBytes.length + sectorSize - 1) / sectorSize);
-        byte[] img = new byte[(xbeSector + xbeSectors) * sectorSize];
+        byte[] img = new byte[(xbeSector + xbeSectors + 1) * sectorSize];
 
-        // Header at 0x10000 (sector 32): "MICROSOFT*XBOX*MEDIA" + rootSector (le32) + rootSize (le32)
         byte[] magic = "MICROSOFT*XBOX*MEDIA".getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(magic, 0, img, 0x10000, magic.length);
         ByteBuffer hdr = ByteBuffer.wrap(img, 0x10000, 40).slice().order(ByteOrder.LITTLE_ENDIAN);
@@ -334,15 +580,14 @@ public final class DiscManagerTest {
         hdr.putInt(24, sectorSize);
 
         // Root directory BST at sector 33:
-        //   node 0 (offset 0): "art.rcf" (sector 33, size 0), right child at offset 32 (word 8)
+        //   node 0 (offset 0): "art.rcf" (invalid sector to catch offset bugs), right child at offset 32 (word 8)
         //   node 1 (offset 32): "default.xbe" (sector 34, size xbeBytes.length)
-        // Placing default.xbe at a non-zero BST offset also exercises XisoExtractor.findEntry() offset slicing.
         int dirOff = rootSector * sectorSize;
         byte[] artName = "art.rcf".getBytes(StandardCharsets.US_ASCII);
         ByteBuffer rootEnt = ByteBuffer.wrap(img, dirOff, 14).slice().order(ByteOrder.LITTLE_ENDIAN);
         rootEnt.putShort(0, (short) 0);
-        rootEnt.putShort(2, (short) 8); // 8 * 4 = byte offset 32
-        rootEnt.putInt(4, 999999);      // deliberately invalid sector on root node to catch offset bugs
+        rootEnt.putShort(2, (short) 8);
+        rootEnt.putInt(4, 999999);
         rootEnt.putInt(8, 12345678);
         rootEnt.put(12, (byte) 0x20);
         rootEnt.put(13, (byte) artName.length);
@@ -358,8 +603,8 @@ public final class DiscManagerTest {
         ent.put(13, (byte) name.length);
         System.arraycopy(name, 0, img, dirOff + 32 + 14, name.length);
 
-        // default.xbe payload at sector 34
         System.arraycopy(xbeBytes, 0, img, xbeSector * sectorSize, xbeBytes.length);
+        img[img.length - 1] = (byte) markerByte;
 
         File parent = out.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();

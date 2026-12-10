@@ -44,6 +44,16 @@ final class DiscManager {
         String match(String sha1);
     }
 
+    /** Reports usable storage space in bytes for a directory. */
+    interface FreeSpaceProbe {
+        long usableSpace(File dir);
+    }
+
+    /** Moves/renames a file during activation (injectable for atomic-rollback tests). */
+    interface FileMover {
+        boolean move(File src, File dst);
+    }
+
     /** Handle owning a seekable {@link FileChannel} plus any underlying OS descriptor (e.g. Android PFD). */
     interface SeekableHandle extends AutoCloseable {
         FileChannel channel();
@@ -55,7 +65,7 @@ final class DiscManager {
     interface ImportSource {
         String displayName();
         long sizeBytes();
-        /** Optional seekable channel for pre-validation before copying. Return null if non-seekable. */
+        /** Optional seekable channel for fast fail-early preflight before copying. Return null if non-seekable. */
         SeekableHandle openSeekableChannel() throws IOException;
         InputStream openInputStream() throws IOException;
     }
@@ -162,17 +172,28 @@ final class DiscManager {
     };
 
     static final RegionMatcher RETAIL_REGION_MATCHER = DiscManager::regionForSha1;
+    static final FreeSpaceProbe DEFAULT_FREE_SPACE_PROBE = File::getUsableSpace;
+    static final FileMover DEFAULT_FILE_MOVER = File::renameTo;
 
     private final ReadProbe readProbe;
     private final RegionMatcher regionMatcher;
+    private final FreeSpaceProbe freeSpaceProbe;
+    private final FileMover fileMover;
 
     DiscManager() {
-        this(DEFAULT_READ_PROBE, RETAIL_REGION_MATCHER);
+        this(DEFAULT_READ_PROBE, RETAIL_REGION_MATCHER, DEFAULT_FREE_SPACE_PROBE, DEFAULT_FILE_MOVER);
     }
 
     DiscManager(ReadProbe readProbe, RegionMatcher regionMatcher) {
+        this(readProbe, regionMatcher, DEFAULT_FREE_SPACE_PROBE, DEFAULT_FILE_MOVER);
+    }
+
+    DiscManager(ReadProbe readProbe, RegionMatcher regionMatcher,
+                FreeSpaceProbe freeSpaceProbe, FileMover fileMover) {
         this.readProbe = readProbe != null ? readProbe : DEFAULT_READ_PROBE;
         this.regionMatcher = regionMatcher != null ? regionMatcher : RETAIL_REGION_MATCHER;
+        this.freeSpaceProbe = freeSpaceProbe != null ? freeSpaceProbe : DEFAULT_FREE_SPACE_PROBE;
+        this.fileMover = fileMover != null ? fileMover : DEFAULT_FILE_MOVER;
     }
 
     static String regionForSha1(String sha1) {
@@ -247,7 +268,7 @@ final class DiscManager {
                     }
                     continue;
                 }
-                promoteFile(stagingXbe, cachedXbe);
+                activateExecutableWithRollback(stagingXbe, cachedXbe);
                 cleanupStrayPreviewXbe(assetsDir);
                 return DiscState.ready(candidate, cachedXbe, region, sha1, candidate.length());
             } catch (Exception e) {
@@ -300,10 +321,13 @@ final class DiscManager {
     /**
      * Imports a user-selected disc safely:
      * <ul>
-     *   <li>Pre-validates via seekable channel before copying 2.3 GB or touching any existing disc.</li>
-     *   <li>Reuses an already-readable identical disc in {@code assetsDir} instead of duplicating 2.3 GB.</li>
-     *   <li>Preserves the previous valid disc if validation or copying fails.</li>
-     *   <li>Stores {@code default.xbe} in {@code xbeCacheDir} so {@code game_files.cpp} still mounts the ISO.</li>
+     *   <li>Runs fast fail-early preflight via seekable channel when available before copying.</li>
+     *   <li>Requires enough free space to hold the new copy alongside any existing working disc;
+     *       never deletes the working copy before the replacement is fully staged, verified, and activated.</li>
+     *   <li>Always verifies the final staged file on disk (size where known, readability, XISO structure,
+     *       and EU/USA {@code default.xbe} SHA-1) — never trusts a separate preflight read as proof of what landed.</li>
+     *   <li>Rolls back atomically if promoting either the disc or cached {@code default.xbe} fails, and
+     *       never broad-deletes unrelated disc/temp files in {@code assetsDir}.</li>
      * </ul>
      */
     ImportResult importDisc(File assetsDir, File xbeCacheDir, StoredMetadata stored,
@@ -313,12 +337,11 @@ final class DiscManager {
 
         String safeName = sanitizeDiscName(source.displayName());
         long expectedBytes = source.sizeBytes();
-        File stagingXbe = new File(xbeCacheDir, "default.xbe.staging");
-        stagingXbe.delete();
 
-        // 1. Pre-validate the selected source directly before deleting anything or copying 2.3 GB.
-        String validatedSha1 = null;
-        String validatedRegion = null;
+        // 1. Optional fast fail-early preflight (never treated as proof of what lands on disk).
+        String preflightSha1 = null;
+        File preflightXbe = new File(xbeCacheDir, "default.xbe.preflight.tmp");
+        preflightXbe.delete();
         reportProgress(progress, "Checking Xbox disc header & region...", 0, true);
         try (SeekableHandle handle = source.openSeekableChannel()) {
             FileChannel ch = handle != null ? handle.channel() : null;
@@ -327,70 +350,58 @@ final class DiscManager {
                     long chSize = ch.size();
                     if (chSize > 0) expectedBytes = chSize;
                 }
-                String sha1 = XisoExtractor.extractDefaultXbeAndSha1(ch, stagingXbe);
+                String sha1 = XisoExtractor.extractDefaultXbeAndSha1(ch, preflightXbe);
                 String region = regionMatcher.match(sha1);
                 if (region.isEmpty()) {
-                    stagingXbe.delete();
                     throw new XisoExtractor.InvalidXisoException(unrecognizedShaMessage(sha1));
                 }
-                validatedSha1 = sha1;
-                validatedRegion = region;
+                preflightSha1 = sha1;
             }
         } catch (XisoExtractor.InvalidXisoException e) {
-            stagingXbe.delete();
             throw e;
         } catch (IOException nonSeekable) {
-            // Virtual/pipe provider: fall back to streaming into a temp file and validating before swap.
-            stagingXbe.delete();
+            // Virtual/pipe provider: fall back to streaming and validating the staged copy on disk.
+        } finally {
+            preflightXbe.delete();
         }
 
-        // 2. Check existing state: reuse identical readable disc to avoid an unnecessary 2.3 GB duplicate copy.
+        // 2. Inspect currently active valid disc (kept completely intact until replacement succeeds).
         DiscState existing = inspect(assetsDir, xbeCacheDir, stored);
         File existingIso = (existing.status == Status.READY && existing.discFile != null
                 && isDiscImageName(existing.discFile.getName())) ? existing.discFile : null;
 
-        if (validatedSha1 != null && existingIso != null
-                && validatedSha1.equalsIgnoreCase(existing.xbeSha1)
-                && (expectedBytes <= 0 || existingIso.length() == expectedBytes)) {
-            File finalXbe = new File(xbeCacheDir, "default.xbe");
-            promoteFile(stagingXbe, finalXbe);
-            cleanupStrayPreviewXbe(assetsDir);
-            DiscState reused = DiscState.ready(existingIso, finalXbe, validatedRegion, validatedSha1, existingIso.length());
-            return new ImportResult(reused, true);
-        }
-
-        // 3. Check storage headroom before touching any existing valid disc.
-        long usable = assetsDir.getUsableSpace();
-        boolean deleteOldBeforeCopy = false;
-        if (expectedBytes > 0 && usable > 0 && usable < expectedBytes + MIN_FREE_HEADROOM_BYTES) {
-            long oldBytes = existingIso != null ? existingIso.length() : 0L;
-            if (validatedSha1 != null && existingIso != null && usable + oldBytes >= expectedBytes + MIN_FREE_HEADROOM_BYTES) {
-                // Only free old disc first when new source is already validated and space truly requires it.
-                deleteOldBeforeCopy = true;
-            } else {
-                stagingXbe.delete();
+        // 3. Require room for both the existing working disc and the replacement copy; never delete working copy early.
+        if (expectedBytes > 0) {
+            long usable = freeSpaceProbe.usableSpace(assetsDir);
+            long needed = expectedBytes + MIN_FREE_HEADROOM_BYTES;
+            if (usable >= 0 && usable < needed) {
+                String keptNote = existingIso != null ? " Your existing disc was kept intact." : "";
                 throw new IOException(String.format(Locale.US,
-                        "Not enough free storage (need %.1f MB, have %.1f MB available)",
-                        (expectedBytes + MIN_FREE_HEADROOM_BYTES) / (1024.0 * 1024.0),
-                        usable / (1024.0 * 1024.0)));
+                        "Not enough free storage to stage replacement (need %.1f MB free, have %.1f MB available).%s",
+                        needed / (1024.0 * 1024.0),
+                        usable / (1024.0 * 1024.0),
+                        keptNote));
             }
         }
 
-        File tmp = new File(assetsDir, "." + safeName + ".importing.tmp");
-        tmp.delete();
+        File tmpIso = new File(assetsDir, "." + safeName + ".importing.tmp");
+        File stagingXbe = new File(xbeCacheDir, "default.xbe.staging");
+        tmpIso.delete();
+        stagingXbe.delete();
+
+        File promotedDest = null;
+        File finalXbe = new File(xbeCacheDir, "default.xbe");
+        File backupXbe = new File(xbeCacheDir, "default.xbe.prev.bak");
+        boolean xbeBackedUp = false;
 
         try {
-            if (deleteOldBeforeCopy && existingIso != null) {
-                existingIso.delete();
-            }
-
-            // 4. Stream into a hidden temp file in assetsDir so an aborted/failed copy never leaves a fake "Ready" ISO.
+            // 4. Stream into a hidden temp file in assetsDir.
             reportProgress(progress, "Copying " + safeName + "...", 0, expectedBytes <= 0);
+            long copied = 0;
             try (InputStream in = source.openInputStream();
-                 OutputStream out = new FileOutputStream(tmp)) {
+                 OutputStream out = new FileOutputStream(tmpIso)) {
                 if (in == null) throw new IOException("Could not open selected file");
                 byte[] buf = new byte[256 * 1024];
-                long copied = 0;
                 long lastUi = 0;
                 int n;
                 while ((n = in.read(buf)) > 0) {
@@ -413,46 +424,83 @@ final class DiscManager {
                 out.flush();
             }
 
-            // Verify our own newly staged file is actually readable before finalizing.
-            String readErr = readProbe.probe(tmp);
-            if (readErr != null) {
-                throw new IOException("Staged disc image is not readable: " + readErr);
+            // 5. Verify what actually landed on disk: exact size (where known), readability, XISO structure,
+            //    default.xbe extraction, SHA-1, region, and consistency with preflight.
+            if (expectedBytes > 0 && (copied != expectedBytes || tmpIso.length() != expectedBytes)) {
+                throw new IOException(String.format(Locale.US,
+                        "Copied disc image is incomplete (got %d bytes on disk, expected %d bytes)",
+                        tmpIso.length(), expectedBytes));
+            }
+            String stagedReadErr = readProbe.probe(tmpIso);
+            if (stagedReadErr != null) {
+                throw new IOException("Staged disc image is not readable: " + stagedReadErr);
             }
 
-            // If source wasn't seekable, validate the staged temp file now BEFORE touching any existing valid disc.
-            if (validatedSha1 == null) {
-                reportProgress(progress, "Checking Xbox disc header & region...", 1000, true);
-                String sha1 = XisoExtractor.extractDefaultXbeAndSha1(tmp, stagingXbe);
-                String region = regionMatcher.match(sha1);
-                if (region.isEmpty()) {
-                    throw new XisoExtractor.InvalidXisoException(unrecognizedShaMessage(sha1));
-                }
-                validatedSha1 = sha1;
-                validatedRegion = region;
+            reportProgress(progress, "Verifying staged Xbox disc image...", 1000, true);
+            String stagedSha1 = XisoExtractor.extractDefaultXbeAndSha1(tmpIso, stagingXbe);
+            String stagedRegion = regionMatcher.match(stagedSha1);
+            if (stagedRegion.isEmpty()) {
+                throw new XisoExtractor.InvalidXisoException(unrecognizedShaMessage(stagedSha1));
+            }
+            if (preflightSha1 != null && !preflightSha1.equalsIgnoreCase(stagedSha1)) {
+                throw new IOException("Staged disc image changed during copy (expected default.xbe SHA-1 "
+                        + preflightSha1 + ", got " + stagedSha1 + ")");
+            }
+            String stagingXbeErr = readProbe.probe(stagingXbe);
+            if (stagingXbeErr != null) {
+                throw new IOException("Extracted default.xbe is not readable: " + stagingXbeErr);
             }
 
-            // 5. Commit atomically: remove old disc images (preserving saves/settings/mods/other files),
-            //    pick a non-colliding destination if a foreign-owned file refused deletion, and rename tmp -> dest.
-            deleteOldDiscImages(assetsDir, tmp);
+            // 6. Activate both files atomically without overwriting existingIso or losing finalXbe on error.
             File dest = chooseDestinationFile(assetsDir, safeName);
-            if (!tmp.renameTo(dest)) {
+            if (!fileMover.move(tmpIso, dest)) {
                 throw new IOException("Could not finalize " + dest.getName());
             }
+            promotedDest = dest;
 
-            String finalReadErr = readProbe.probe(dest);
-            if (finalReadErr != null) {
-                dest.delete();
-                throw new IOException("Finalized disc image is not readable: " + finalReadErr);
+            String finalDiscErr = readProbe.probe(dest);
+            if (finalDiscErr != null) {
+                throw new IOException("Finalized disc image is not readable: " + finalDiscErr);
             }
 
-            File finalXbe = new File(xbeCacheDir, "default.xbe");
-            promoteFile(stagingXbe, finalXbe);
+            backupXbe.delete();
+            if (finalXbe.exists()) {
+                if (!fileMover.move(finalXbe, backupXbe)) {
+                    throw new IOException("Could not back up previous cached default.xbe");
+                }
+                xbeBackedUp = true;
+            }
+            if (!fileMover.move(stagingXbe, finalXbe)) {
+                throw new IOException("Could not activate cached default.xbe");
+            }
+            String finalXbeErr = readProbe.probe(finalXbe);
+            if (finalXbeErr != null) {
+                throw new IOException("Activated cached default.xbe is not readable: " + finalXbeErr);
+            }
+
+            // 7. Activation succeeded: remove only the backup XBE and the specific previous active disc
+            //    (never broad-deleting unrelated files in assetsDir).
+            if (xbeBackedUp) {
+                backupXbe.delete();
+                xbeBackedUp = false;
+            }
+            if (existingIso != null && !existingIso.equals(dest)) {
+                existingIso.delete();
+            }
             cleanupStrayPreviewXbe(assetsDir);
 
-            DiscState ready = DiscState.ready(dest, finalXbe, validatedRegion, validatedSha1, dest.length());
+            DiscState ready = DiscState.ready(dest, finalXbe, stagedRegion, stagedSha1, dest.length());
             return new ImportResult(ready, false);
         } catch (Exception e) {
-            tmp.delete();
+            // Roll back any partial activation so the previous working disc and cached default.xbe stay intact.
+            if (xbeBackedUp) {
+                if (finalXbe.exists()) finalXbe.delete();
+                fileMover.move(backupXbe, finalXbe);
+            }
+            if (promotedDest != null) {
+                promotedDest.delete();
+            }
+            tmpIso.delete();
             stagingXbe.delete();
             throw e;
         }
@@ -480,6 +528,32 @@ final class DiscManager {
         return state;
     }
 
+    private void activateExecutableWithRollback(File stagingXbe, File finalXbe) throws IOException {
+        File parent = finalXbe.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File backup = new File(parent, finalXbe.getName() + ".prev.bak");
+        backup.delete();
+        boolean backedUp = false;
+        try {
+            if (finalXbe.exists()) {
+                if (!fileMover.move(finalXbe, backup)) {
+                    throw new IOException("Could not back up " + finalXbe.getAbsolutePath());
+                }
+                backedUp = true;
+            }
+            if (!fileMover.move(stagingXbe, finalXbe)) {
+                throw new IOException("Could not move " + stagingXbe.getName() + " to " + finalXbe.getAbsolutePath());
+            }
+            if (backedUp) backup.delete();
+        } catch (IOException e) {
+            if (backedUp) {
+                if (finalXbe.exists()) finalXbe.delete();
+                fileMover.move(backup, finalXbe);
+            }
+            throw e;
+        }
+    }
+
     private static List<File> listIsoCandidates(File assetsDir, StoredMetadata stored) {
         File[] files = assetsDir.listFiles();
         if (files == null || files.length == 0) return Collections.emptyList();
@@ -493,18 +567,6 @@ final class DiscManager {
         list.sort(Comparator.<File, Integer>comparing(f -> f.getName().equals(preferred) ? 0 : 1)
                 .thenComparing(File::getName));
         return list;
-    }
-
-    private static void deleteOldDiscImages(File assetsDir, File keepFile) {
-        File[] existing = assetsDir.listFiles();
-        if (existing == null) return;
-        for (File f : existing) {
-            if (f.equals(keepFile) || !f.isFile()) continue;
-            String n = f.getName().toLowerCase(Locale.ROOT);
-            if (n.endsWith(".xiso") || n.endsWith(".iso") || n.endsWith(".tmp")) {
-                f.delete(); // best-effort: foreign-owned files may return false, handled by chooseDestinationFile
-            }
-        }
     }
 
     private static File chooseDestinationFile(File assetsDir, String safeName) {
@@ -540,17 +602,6 @@ final class DiscManager {
         }
         if (hasIso && !hasLooseRcf) {
             looseXbe.delete();
-        }
-    }
-
-    private static void promoteFile(File src, File dst) throws IOException {
-        File parent = dst.getParentFile();
-        if (parent != null && !parent.exists()) parent.mkdirs();
-        if (dst.exists() && !dst.delete()) {
-            throw new IOException("Could not replace " + dst.getAbsolutePath());
-        }
-        if (!src.renameTo(dst)) {
-            throw new IOException("Could not move " + src.getName() + " to " + dst.getAbsolutePath());
         }
     }
 
