@@ -27,7 +27,9 @@ public final class ApkRepackerTest {
         }
 
         ApkVerifier.Result original = new ApkVerifier.Builder(baseApk).build().verify();
-        ApkVerifier.Result repacked = new ApkVerifier.Builder(update).build().verify();
+        // Exercise v2 as well as v3. The app's API 29 minimum normally makes the verifier select v3.
+        ApkVerifier.Result repacked = new ApkVerifier.Builder(update)
+                .setMinCheckedPlatformVersion(24).build().verify();
         if (!original.isVerified() || !repacked.isVerified() || !repacked.isVerifiedUsingV2Scheme()
                 || !repacked.isVerifiedUsingV3Scheme() || original.getSignerCertificates().size() != 1
                 || !original.getSignerCertificates().equals(repacked.getSignerCertificates())) {
