@@ -95,6 +95,9 @@ public final class DiscManagerTest {
         assertEquals(DiscManager.Status.READY, reopened.status, "Reopen READY");
         assertEquals("usa", reopened.region, "Reopen region usa");
 
+        // A process kill can leave the new executable beside metadata for the old disc.
+        Files.write(reopened.xbeFile.toPath(), "OTHER_REGION".getBytes(StandardCharsets.US_ASCII));
+
         // Build-prep succeeds with validated xbeFile.
         DiscManager.DiscState buildReady = mgr.prepareForBuild(assets, xbeCache, stored);
         assertEquals(DiscManager.Status.READY, buildReady.status, "Build prep READY");

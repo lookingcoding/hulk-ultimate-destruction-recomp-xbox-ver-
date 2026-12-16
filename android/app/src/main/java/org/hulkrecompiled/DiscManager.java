@@ -290,7 +290,8 @@ final class DiscManager {
             // Fast path: unchanged file matching cached validated metadata and readable cached default.xbe.
             if (stored != null && stored.matches(candidate)) {
                 String cachedRegion = regionMatcher.match(stored.xbeSha1);
-                if (!cachedRegion.isEmpty() && cachedXbe.isFile() && readProbe.probe(cachedXbe) == null) {
+                if (!cachedRegion.isEmpty() && cachedXbe.isFile() && readProbe.probe(cachedXbe) == null
+                        && cacheMatches(cachedXbe, stored.xbeSha1)) {
                     cleanupStrayPreviewXbe(assetsDir);
                     return DiscState.ready(candidate, cachedXbe, cachedRegion, stored.xbeSha1, candidate.length());
                 }
@@ -567,6 +568,16 @@ final class DiscManager {
             throw new IOException(unrecognizedShaMessage(state.xbeSha1));
         }
         return state;
+    }
+
+    // A replacement may have been interrupted between promoting the XBE and saving
+    // metadata. Re-extract just the executable if the cached pair is inconsistent.
+    private static boolean cacheMatches(File cachedXbe, String expected) {
+        try {
+            return expected.equalsIgnoreCase(XisoExtractor.sha1File(cachedXbe));
+        } catch (Exception unreadable) {
+            return false;
+        }
     }
 
     private void activateExecutableWithRollback(File stagingXbe, File finalXbe) throws IOException {

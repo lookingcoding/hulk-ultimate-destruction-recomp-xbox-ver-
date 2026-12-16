@@ -1,10 +1,14 @@
 # Hulk Recompiled on Android (arm64-v8a, Tester Preview)
 
-We **do have a tester preview Android APK** available in [Releases (`v0.5.9-android-preview`)](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/releases/tag/v0.5.9-android-preview).
+The [Android tester preview](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/releases/tag/v0.5.9-android-preview.4) targets ARM64 devices. The changes below to guest linking and cache validation are newer than Preview 4.
 
 This folder holds the Android build: a first-run ISO/XISO launcher (`LauncherActivity`), the on-device ARM64 recompiler/compiler/repacker pipeline (`xbe_recomp` + `clang` + `lld` + `apksig`), SDL3's activity (`MainActivity`), and both EU (`libmain.so`) and USA (`libmain_usa.so`) native host libraries in [`app/src/main/cpp`](app/src/main/cpp).
 
-**Tester preview status:** This is an early test build with **no mobile/touch controls yet** (a controller is needed), and it has not been tested on a physical Android device yet because the developer does not own one. Feedback and logs are welcome on [#33](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/issues/33).
+**Testing requires a controller.** Full gameplay on a physical Android device is still unverified. The preview repacks itself with a public debug key, so a matching signature cannot authenticate a download. Use the project release page and verify the APK checksum. Never bundle a production signing key. Back up saves before testing and avoid interrupting disc replacement. Report the first failing stage and a reviewed log on [#33](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/issues/33).
+
+The launcher checks the cached executable against the recorded SHA-1 and re-extracts it from the disc on mismatch. This recovers a stale executable after an interruption. It does not guarantee recovery of every interrupted file swap.
+
+The device invokes LLD directly. The launcher links against the selected regional host, ARM64 builtins, unwind support and Android API 29 system library stubs. Missing symbols now fail the link before repacking. The APK test exercises the same command with both hosts and checks the generated ELF dependencies.
 
 ## Layout
 
