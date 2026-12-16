@@ -67,7 +67,7 @@ jobs:
           cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target
           hulk_loader hulk_modtool xbe_recomp xbe_symbols compiler_files
           HulkRecompiled HulkRecompiledUSA
-          hulk_simulation_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
+          hulk_simulation_tests hulk_vehicle_spring_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
           hulk_cheat_tests hulk_native_screen_tests hulk_hint_eu_tests hulk_hint_usa_tests
           hulk_input_tests hulk_input_usa_tests hulk_mouse_tests hulk_bindings_tests
           hulk_controls_tests hulk_controls_usa_tests
@@ -85,8 +85,15 @@ jobs:
           install -Dm755 "$BUILD_DIR/HulkRecompiledUSA" "$appdir/usr/bin/game/HulkRecompiledUSA"
           eu_sha=$(grep -E '^sha1 *=' config/game.toml | grep -oE '[0-9a-fA-F]{40}')
           usa_sha=$(grep -E '^sha1 *=' config/game_usa.toml | grep -oE '[0-9a-fA-F]{40}')
-          strings "$appdir/usr/bin/game/HulkRecompiled" | grep -Fxq "$eu_sha" || { echo "HulkRecompiled missing full EU kImageSha1 ($eu_sha)"; exit 1; }
-          strings "$appdir/usr/bin/game/HulkRecompiledUSA" | grep -Fxq "$usa_sha" || { echo "HulkRecompiledUSA missing full USA kImageSha1 ($usa_sha)"; exit 1; }
+          # Both binaries contain both release hashes in release.cpp's table, so also check the generated kImageSha1.
+          check_sha() {
+            target=$1 exe=$2 sha=$3
+            grep -Fxq "extern const char kImageSha1[] = \"$sha\";" "$BUILD_DIR/${target}_xbe.cpp" ||
+              { echo "$target was built with the wrong kImageSha1 (expected $sha)"; exit 1; }
+            strings "$exe" | grep -Fx "$sha" >/dev/null || { echo "$exe missing full kImageSha1 ($sha)"; exit 1; }
+          }
+          check_sha HulkRecompiled "$appdir/usr/bin/game/HulkRecompiled" "$eu_sha"
+          check_sha HulkRecompiledUSA "$appdir/usr/bin/game/HulkRecompiledUSA" "$usa_sha"
           mkdir -p "$appdir/usr/bin/game/compiler" "$appdir/usr/lib"
           cp -r "$BUILD_DIR/compiler/"* "$appdir/usr/bin/game/compiler/"
           rm -rf "$appdir/usr/bin/game/compiler/work"
@@ -131,11 +138,17 @@ jobs:
           rm -rf "$smoke_dir"
           cat > "$appdir/AppRun" <<'EOF'
           #!/bin/sh
+          # Locate this AppDir when AppRun is started directly instead of through the AppImage runtime.
+          if [ -z "${APPDIR:-}" ]; then
+              APPDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+              export APPDIR
+          fi
           # The loader checks beside APPIMAGE first for external overrides, else uses the bundled game/ inside APPDIR.
           export LD_LIBRARY_PATH="${APPDIR}/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           exec "${APPDIR}/usr/bin/Hulk Recompiled" "$@"
           EOF
           chmod +x "$appdir/AppRun"
+          sh tests/linux_loader_paths.sh "$BUILD_DIR/Hulk Recompiled" "$appdir/AppRun"
           cat > "$appdir/hulk-recompiled.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
@@ -176,9 +189,15 @@ jobs:
           ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$BUILD_DIR/appimagetool" "$appdir" \
             "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage"
           chmod +x "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage"
-          # Smoke-test launching from an unrelated directory: loader must find bundled game/HulkRecompiled (not "The game folder is missing files").
-          smoke_out="$(cd /tmp && APPIMAGE_EXTRACT_AND_RUN=1 "$OLDPWD/$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage" 2>&1 || true)"
+          # Smoke-test launching from an unrelated directory: the AppImage must find bundled game/HulkRecompiled,
+          # create assets/ beside itself with instructions, and name that folder when no game files are present.
+          smoke_dir=$(mktemp -d "$BUILD_DIR/appimage-smoke.XXXXXX")
+          cp "$BUILD_DIR/Hulk_Recompiled-x86_64.AppImage" "$smoke_dir/HulkRecompiled.AppImage"
+          smoke_out="$(cd /tmp && APPIMAGE_EXTRACT_AND_RUN=1 "$OLDPWD/$smoke_dir/HulkRecompiled.AppImage" 2>&1 || true)"
           echo "$smoke_out"
+          [ -d "$smoke_dir/assets" ] || { echo "ERROR: AppImage did not create the assets folder beside itself"; exit 1; }
+          [ -f "$smoke_dir/assets/PUT YOUR GAME ISO HERE.txt" ] || { echo "ERROR: AppImage did not write the assets instructions"; exit 1; }
+          echo "$smoke_out" | grep -Fq "$smoke_dir/assets" || { echo "ERROR: missing-game message does not name the assets folder"; exit 1; }
           if echo "$smoke_out" | grep -q "The game folder is missing files"; then
             echo "ERROR: loader failed to find bundled game/HulkRecompiled"
             exit 1

@@ -140,7 +140,7 @@ X86_FUNC(WORLD_UPDATE) {
     // measured since the previous call plus whatever the clock still held.
     if (path == hulk::UpdatePath::Unpaced) {
         hulk::g_world_dt = elapsed + clock.Drain();  // the drained time the update runs with
-        X86_MEM32(stack + 8) = std::bit_cast<uint32_t>(elapsed + clock.Drain());
+        X86_MEM32(stack + 8) = std::bit_cast<uint32_t>(hulk::g_world_dt);
         report();
         WORLD_UPDATE_ORIGINAL(ctx, base);
         const uint32_t eax = ctx.eax;

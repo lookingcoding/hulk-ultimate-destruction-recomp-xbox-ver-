@@ -147,6 +147,12 @@ Keyboard and mouse input is mapped to player 1 alongside any connected Xbox/Play
    play.bat
    ```
 
+### Steam Deck and Linux (AppImage)
+
+In Desktop Mode, put the AppImage in a writable folder of its own and allow it to run as a program. Create an `assets` folder beside the AppImage. The launcher in this source tree also creates it on first run if it can't find an existing one.
+
+Put your Xbox `.iso` or `.xiso` inside `assets`, or put the extracted game files there with `default.xbe` directly inside `assets`. Start the AppImage again. If it returns to Steam, launch it from Desktop Mode to see the error and check the `logs` folder beside the AppImage.
+
 ### Android (arm64-v8a, Tester Preview)
 
 We **do have a tester preview Android version** available in [Releases (`v0.5.9-android-preview`)](https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-/releases/tag/v0.5.9-android-preview).
