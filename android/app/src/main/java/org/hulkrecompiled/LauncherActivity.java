@@ -643,14 +643,8 @@ public class LauncherActivity extends Activity {
                 }
 
                 File outSo = new File(work, libName);
-                runTool("build:link", work, nativeDir, Arrays.asList(
-                        lldBin.getAbsolutePath(),
-                        "-flavor", "gnu",
-                        "-shared",
-                        "-z", "max-page-size=16384",
-                        "--allow-shlib-undefined",
-                        "-o", outSo.getAbsolutePath(),
-                        "@" + rsp.getAbsolutePath()), true);
+                runTool("build:link", work, nativeDir, GuestLink.command(
+                        lldBin, rsp, outSo, new File(nativeDir), recompDir, isUsa), true);
                 launcherLog.log("build:link", "linked " + libName + " sizeBytes=" + outSo.length());
 
                 // Clean up intermediate .cpp/.o to reclaim space before repacking APK

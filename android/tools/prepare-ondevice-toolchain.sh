@@ -179,6 +179,17 @@ cp -rf "$REPO_ROOT/sdk/xdk/." "$ASSETS_DIR/xdk/"
 cp -f "$REPO_ROOT/sdk/runtime/cpu/"*.h "$ASSETS_DIR/include/cpu/"
 cp -rf "$REPO_ROOT/sdk/runtime/cpu/freestanding/." "$ASSETS_DIR/include/cpu/freestanding/"
 
+# LLD runs directly on the device, without the NDK clang driver's runtime inputs.
+# Keep link-only API stubs out of jniLibs so Android loads its own system libraries.
+prebuilt="${READELF%/bin/llvm-readelf}"
+runtime=$("$prebuilt/bin/clang" --print-resource-dir)/lib/linux
+mkdir -p "$ASSETS_DIR/link"
+cp "$runtime/aarch64/libunwind.a" "$ASSETS_DIR/link/libunwind.a"
+cp "$runtime/libclang_rt.builtins-aarch64-android.a" "$ASSETS_DIR/link/builtins.a"
+for lib in m c dl; do
+    cp "$prebuilt/sysroot/usr/lib/aarch64-linux-android/29/lib$lib.so" "$ASSETS_DIR/link/lib$lib.stub"
+done
+
 cat > "$ASSETS_DIR/hulk-android-tables.h" <<'EOF'
 #pragma once
 #include "x86_recomp_shared.h"

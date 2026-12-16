@@ -289,7 +289,7 @@ jobs:
 
           unpack="$RUNNER_TEMP/apk-libs"
           rm -rf "$unpack"; mkdir -p "$unpack"
-          unzip -q -o "$apk" "lib/arm64-v8a/libmain.so" "lib/arm64-v8a/libSDL3.so" -d "$unpack"
+          unzip -q -o "$apk" "lib/arm64-v8a/libmain*.so" "lib/arm64-v8a/libSDL3.so" "assets/recomp/link/*" -d "$unpack"
 
           sha1=$(grep -E '^ *sha1 *=' config/game.toml | grep -oE '[0-9a-fA-F]{40}')
           if [ -z "$sha1" ]; then
@@ -312,6 +312,25 @@ jobs:
           "$readelf" -h "$unpack/lib/arm64-v8a/libmain.so" | grep -E 'Class|Machine'
           "$readelf" --dyn-syms "$unpack/lib/arm64-v8a/libmain.so" | grep -E ' SDL_main$'
           "$readelf" -d "$unpack/lib/arm64-v8a/libmain.so" | grep -E 'NEEDED'
+
+          # Exercise both regional links without using a retail disc or running ARM code.
+          bin=$(dirname "$readelf")
+          cat > "$unpack/guest.c" <<'EOF'
+          extern void host(void) __asm__("_Z9x86_rdtscv");
+          extern void _Unwind_Resume(void *);
+          extern double sin(double);
+          extern void *memcpy(void *, const void *, unsigned long);
+          double guest(int *p, void *dst, void *src, double x) {
+              host();
+              if (__atomic_exchange_n(p, 1, __ATOMIC_ACQ_REL)) _Unwind_Resume(src);
+              memcpy(dst, src, 16);
+              return sin(x);
+          }
+          EOF
+          "$bin/clang" --target=aarch64-linux-android29 -fPIC -fno-builtin -moutline-atomics -c "$unpack/guest.c" -o "$unpack/guest.o"
+          echo guest.o > "$unpack/objects.rsp"
+          javac --release 17 -d "$unpack" android/app/src/{main/java/org/hulkrecompiled/GuestLink,test/java/org/hulkrecompiled/GuestLinkTest}.java
+          java -cp "$unpack" org.hulkrecompiled.GuestLinkTest "$unpack" "$bin/ld.lld" "$readelf"
 
           # the manifest's android:glEsVersion, as the package manager reads it out of the APK
           mapfile -t aapts < <(printf '%s\n' "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/aapt | sort -V)
