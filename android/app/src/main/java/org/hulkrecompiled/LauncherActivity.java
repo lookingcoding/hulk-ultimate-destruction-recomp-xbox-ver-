@@ -577,6 +577,7 @@ public class LauncherActivity extends Activity {
                 File incDir = new File(recompDir, "include");
                 File freestandingDir = new File(recompDir, "include/cpu/freestanding");
                 File tablesHeader = new File(recompDir, "hulk-android-tables.h");
+                File hooksHeader = new File(recompDir, isUsa ? "main_usa-hooks.h" : "main-hooks.h");
 
                 int totalUnits = genFiles.size();
                 AtomicInteger completed = new AtomicInteger(0);
@@ -609,6 +610,8 @@ public class LauncherActivity extends Activity {
                         cmd.add(freestandingDir.getAbsolutePath());
                         cmd.add("-I");
                         cmd.add(genDir.getAbsolutePath());
+                        cmd.add("-include");
+                        cmd.add(hooksHeader.getAbsolutePath());
                         if (cpp.getName().equals("x86_func_mapping.cpp") || cpp.getName().equals("code_tables.cpp")) {
                             cmd.add("-include");
                             cmd.add(tablesHeader.getAbsolutePath());

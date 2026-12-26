@@ -111,6 +111,17 @@ android {
         }
     }
 
+    // Package the hook lists from this variant's actual native libraries.
+    buildTypes.configureEach {
+        val hookAssets = layout.buildDirectory.dir("generated/guestHooks/$name").get().asFile
+        externalNativeBuild.cmake.arguments += "-DHULK_HOOK_ASSETS=" + hookAssets.invariantSeparatorsPath
+        sourceSets.getByName(name).assets.srcDir(hookAssets)
+        val suffix = name.replaceFirstChar { it.uppercaseChar() }
+        tasks.matching { it.name == "merge${suffix}Assets" }.configureEach {
+            dependsOn("externalNativeBuild$suffix")
+        }
+    }
+
     buildTypes {
         debug {
             signingConfig = signingConfigs.getByName("debug")

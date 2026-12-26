@@ -230,3 +230,20 @@ if(TARGET hulk_host_headers_usa OR EXISTS "${HULK_GEN_USA}/code_stubs.cpp")
     target_link_options(main_usa PRIVATE -Wl,--export-dynamic -Wl,-z,max-page-size=16384)
     set_target_properties(main_usa PROPERTIES OUTPUT_NAME "main_usa")
 endif()
+
+if(HULK_HOOK_ASSETS)
+    get_filename_component(ndk_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    find_program(HULK_LLVM_NM llvm-nm PATHS "${ndk_bin}" NO_DEFAULT_PATH REQUIRED)
+    foreach(host main main_usa)
+        if(NOT TARGET ${host})
+            continue()
+        endif()
+        set(header "${HULK_HOOK_ASSETS}/recomp/${host}-hooks.h")
+        set(generator "${CMAKE_CURRENT_SOURCE_DIR}/guest-hooks.cmake")
+        set_property(TARGET ${host} APPEND PROPERTY LINK_DEPENDS "${generator}")
+        add_custom_command(TARGET ${host} POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" "-DNM=${HULK_LLVM_NM}" "-DHOST=$<TARGET_FILE:${host}>"
+                    "-DHEADER=${header}" -P "${generator}"
+            BYPRODUCTS "${header}" VERBATIM)
+    endforeach()
+endif()
