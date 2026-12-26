@@ -1,6 +1,4 @@
-# Native Linux build (issue #30, Stage 1): configure with clang and Ninja, build the loader, the mod tool and the tests
-# that do not need a window or a GPU, run them, and keep the binaries. The recompiled game itself is still Win32 (its
-# window, input, audio and Direct3D layers are COM), so it is not configured here until Stage 2/3.
+# Build both Linux hosts and package them with the compiler in an AppImage.
 name: Linux
 
 on:
@@ -19,7 +17,9 @@ env:
 jobs:
   build:
     name: Ubuntu, clang and Ninja
-    runs-on: ubuntu-latest
+    # Mint 22.x provides glibc 2.39. Moving the runner forward can silently break both
+    # game binaries and the compiler's bundled libraries before the game starts (#38).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld ninja-build cmake pkg-config \
+            binutils clang lld ninja-build cmake pkg-config \
             libasound2-dev libpulse-dev libaudio-dev libjack-jackd2-dev libsndio-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
             libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
@@ -114,6 +114,7 @@ jobs:
               [ -f "$appdir/usr/lib/$base" ] || cp -L "$lib" "$appdir/usr/lib/$base"
             done
           done
+          python3 tests/linux_glibc.py "$appdir"
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/clang" --version
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/ld.lld" --version
           # Smoke-test compiling and linking a dummy game file with the exact flags game_code.cpp uses.

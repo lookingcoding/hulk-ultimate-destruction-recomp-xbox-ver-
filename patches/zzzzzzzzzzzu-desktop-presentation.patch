@@ -1,0 +1,277 @@
+diff --git a/runtime/gpu/d3d11.cpp b/runtime/gpu/d3d11.cpp
+--- a/runtime/gpu/d3d11.cpp
++++ b/runtime/gpu/d3d11.cpp
+@@ -441,7 +441,7 @@
+ 
+     bool CreateDevice();
+     bool CreateSwapChain(HWND hwnd);
+-    void CreateBackBufferView();
++    HRESULT CreateBackBufferView();
+     bool CreateBuffers();
+     void CreateGammaLut();
+     void ResizeSwap();
+@@ -629,6 +629,9 @@
+     Target* draw_ds_ = nullptr;
+     uint32_t guest_w_ = 640;
+     uint32_t guest_h_ = 480;
++    uint64_t retry_resize_at_ = 0;
++    bool reported_resize_failure_ = false;
++    bool reported_occlusion_ = false;
+     uint32_t bb_w_ = 0;
+     uint32_t bb_h_ = 0;
+     float scale_ = 1.0f;
+@@ -783,15 +786,19 @@
+         }
+     }
+     factory_->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+-    CreateBackBufferView();
++    if (HRESULT hr = CreateBackBufferView(); FAILED(hr)) {
++        LOGE("d3d11: initial back buffer failed: %08lX", static_cast<unsigned long>(hr));
++        return false;
++    }
+     LOGI("d3d11: %s swap chain%s", flip_ ? "flip" : "blit", tearing_ ? ", tearing allowed" : "");
+     return true;
+ }
+ 
+-void D3D11Backend::CreateBackBufferView() {
++HRESULT D3D11Backend::CreateBackBufferView() {
+     ComPtr<ID3D11Texture2D> bb;
+-    swap_->GetBuffer(0, IID_PPV_ARGS(&bb));
+-    dev_->CreateRenderTargetView(bb.Get(), nullptr, &bb_rtv_);
++    HRESULT hr = swap_->GetBuffer(0, IID_PPV_ARGS(&bb));
++    if (FAILED(hr)) return hr;
++    return dev_->CreateRenderTargetView(bb.Get(), nullptr, &bb_rtv_);
+ }
+ 
+ bool D3D11Backend::CreateBuffers() {
+@@ -2585,17 +2592,36 @@
+ 
+ void D3D11Backend::ResizeSwap() {
+     HWND hwnd = static_cast<HWND>(app::Window());
+-    RECT rc;
+-    GetClientRect(hwnd, &rc);
+-    uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
+-    uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
++    RECT rc{};
++    if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return;
++    if (presents_ < retry_resize_at_) return;
++    uint32_t w = uint32_t(rc.right - rc.left);
++    uint32_t h = uint32_t(rc.bottom - rc.top);
+     if (w == bb_w_ && h == bb_h_) return;
+     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
+     bound_rt_ = bound_ds_ = nullptr;
+     bb_rtv_.Reset();
+     ctx_->Flush();
+-    swap_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+-    CreateBackBufferView();
++    const HRESULT resized = swap_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
++    // A rejected resize leaves the old buffers in place. Reacquire their views
++    // before drawing and keep their actual dimensions until a retry succeeds.
++    const HRESULT views = CreateBackBufferView();
++    if (FAILED(views)) {
++        LOGE("d3d11: cannot restore back buffer: %08lX (resize %08lX, device %08lX)",
++             static_cast<unsigned long>(views), static_cast<unsigned long>(resized),
++             static_cast<unsigned long>(dev_->GetDeviceRemovedReason()));
++        logx::Flush();
++        throw std::runtime_error("Direct3D 11 back buffer unavailable; see the runtime log");
++    }
++    if (FAILED(resized)) {
++        if (!reported_resize_failure_) {
++            LOGE("d3d11: resize to %ux%u failed: %08lX, retaining %ux%u and retrying",
++                 w, h, static_cast<unsigned long>(resized), bb_w_, bb_h_);
++            reported_resize_failure_ = true;
++        }
++        retry_resize_at_ = presents_ + 60;
++        return;
++    }
+     bb_w_ = w;
+     bb_h_ = h;
+ }
+@@ -2761,6 +2787,11 @@
+         logx::Flush();
+         throw std::runtime_error("Direct3D 11 present failed; see the runtime log");
+     }
++    if (presented == DXGI_STATUS_OCCLUDED && !reported_occlusion_) {
++        HWND hwnd = static_cast<HWND>(app::Window());
++        LOGR("d3d11: occluded %ux%u, visible=%d minimized=%d", bb_w_, bb_h_, IsWindowVisible(hwnd), IsIconic(hwnd));
++        reported_occlusion_ = true;
++    }
+     g_perf.swap += PerfMs(perf_swap);
+     // the flip model unbinds the back buffer
+     bound_rt_ = bound_ds_ = nullptr;
+diff --git a/runtime/gpu/d3d12.cpp b/runtime/gpu/d3d12.cpp
+--- a/runtime/gpu/d3d12.cpp
++++ b/runtime/gpu/d3d12.cpp
+@@ -610,7 +610,7 @@
+     bool CreateSwapChain(HWND hwnd);
+     void CreateHeaps();
+     uint32_t CreateHeap(D3D12_DESCRIPTOR_HEAP_TYPE t, uint32_t n, bool visible, ComPtr<ID3D12DescriptorHeap>& out);
+-    void CreateBackBufferViews();
++    HRESULT CreateBackBufferViews();
+     bool CreateRootSignature();
+     void CreateFrames();
+     void CreateGammaLut();
+@@ -769,6 +769,9 @@
+     Target* draw_ds_ = nullptr;
+     uint32_t guest_w_ = 640;
+     uint32_t guest_h_ = 480;
++    uint64_t retry_resize_at_ = 0;
++    bool reported_resize_failure_ = false;
++    bool reported_occlusion_ = false;
+     uint32_t bb_w_ = 0;
+     uint32_t bb_h_ = 0;
+     float scale_ = 1.0f;
+@@ -821,7 +824,10 @@
+     if (!CreateDevice()) return false;
+     if (!CreateSwapChain(hwnd)) return false;
+     CreateHeaps();
+-    CreateBackBufferViews();
++    if (HRESULT hr = CreateBackBufferViews(); FAILED(hr)) {
++        LOGE("d3d12: initial back buffer failed: %08lX", static_cast<unsigned long>(hr));
++        return false;
++    }
+     if (!CreateRootSignature()) return false;
+     CreateFrames();
+     CreateGammaLut();
+@@ -897,11 +903,13 @@
+     return dev_->GetDescriptorHandleIncrementSize(t);
+ }
+ 
+-void D3D12Backend::CreateBackBufferViews() {
++HRESULT D3D12Backend::CreateBackBufferViews() {
+     for (int i = 0; i < kFrames; i++) {
+-        swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
++        HRESULT hr = swap_->GetBuffer(i, IID_PPV_ARGS(&bb_[i]));
++        if (FAILED(hr)) return hr;
+         dev_->CreateRenderTargetView(bb_[i].Get(), nullptr, Cpu(rtv_heap_.Get(), kRtvCount + i, rtv_inc_));
+     }
++    return S_OK;
+ }
+ 
+ void D3D12Backend::CreateHeaps() {
+@@ -3122,18 +3130,37 @@
+ 
+ void D3D12Backend::ResizeSwap() {
+     HWND hwnd = static_cast<HWND>(app::Window());
+-    RECT rc;
+-    GetClientRect(hwnd, &rc);
+-    uint32_t w = std::max<LONG>(rc.right - rc.left, 1);
+-    uint32_t h = std::max<LONG>(rc.bottom - rc.top, 1);
++    RECT rc{};
++    if (!GetClientRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top) return;
++    if (presents_ < retry_resize_at_) return;
++    uint32_t w = uint32_t(rc.right - rc.left);
++    uint32_t h = uint32_t(rc.bottom - rc.top);
+     if (w == bb_w_ && h == bb_h_) return;
+     Flush();
+     for (auto& f : frames_) {
+         if (f.fence) WaitFence(f.fence);
+     }
+     for (auto& b : bb_) b.Reset();
+-    swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+-    CreateBackBufferViews();
++    const HRESULT resized = swap_->ResizeBuffers(kFrames, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
++    // A rejected resize leaves the old buffers in place. Reacquire their views
++    // before drawing and keep their actual dimensions until a retry succeeds.
++    const HRESULT views = CreateBackBufferViews();
++    if (FAILED(views)) {
++        LOGE("d3d12: cannot restore back buffer: %08lX (resize %08lX, device %08lX)",
++             static_cast<unsigned long>(views), static_cast<unsigned long>(resized),
++             static_cast<unsigned long>(dev_->GetDeviceRemovedReason()));
++        logx::Flush();
++        throw std::runtime_error("Direct3D 12 back buffer unavailable; see the runtime log");
++    }
++    if (FAILED(resized)) {
++        if (!reported_resize_failure_) {
++            LOGE("d3d12: resize to %ux%u failed: %08lX, retaining %ux%u and retrying",
++                 w, h, static_cast<unsigned long>(resized), bb_w_, bb_h_);
++            reported_resize_failure_ = true;
++        }
++        retry_resize_at_ = presents_ + 60;
++        return;
++    }
+     bb_w_ = w;
+     bb_h_ = h;
+ }
+@@ -3337,7 +3364,13 @@
+     DeliverReports();
+     bool vsync = app::Get().vsync;
+     auto perf_swap = PerfClock::now();
+-    CheckGpu(swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0), "present");
++    const HRESULT presented = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
++    CheckGpu(presented, "present");
++    if (presented == DXGI_STATUS_OCCLUDED && !reported_occlusion_) {
++        HWND hwnd = static_cast<HWND>(app::Window());
++        LOGR("d3d12: occluded %ux%u, visible=%d minimized=%d", bb_w_, bb_h_, IsWindowVisible(hwnd), IsIconic(hwnd));
++        reported_occlusion_ = true;
++    }
+     g_perf.swap += PerfMs(perf_swap);
+ 
+     presents_++;
+diff --git a/runtime/xdk/d3d8.cpp b/runtime/xdk/d3d8.cpp
+--- a/runtime/xdk/d3d8.cpp
++++ b/runtime/xdk/d3d8.cpp
+@@ -284,6 +284,8 @@
+         // Direct3D 12, else Direct3D 11 for graphics cards and drivers without it; XBE_RENDERER=d3d11 asks for 11
+         wchar_t asked[16] = {};
+         GetEnvironmentVariableW(L"XBE_RENDERER", asked, DWORD(std::size(asked)));
++        if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version"))
++            LOGR("Host: Wine/Proton");
+         bool want11 = _wcsicmp(asked, L"d3d11") == 0;
+         // d3d12.dll is delay loaded: without it on the system the 12 renderer is never called into
+         if (!want11 && LoadLibraryW(L"d3d12.dll")) {
+diff --git a/runtime/gpu/gl_backend.cpp b/runtime/gpu/gl_backend.cpp
+--- a/runtime/gpu/gl_backend.cpp
++++ b/runtime/gpu/gl_backend.cpp
+@@ -390,6 +390,9 @@
+         const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+         LOGR("gl: context: %s", version ? version : "unknown");
+ #endif
++        const auto* gpu = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
++        const char* driver = SDL_GetCurrentVideoDriver();
++        LOGR("gl: renderer %s, SDL driver %s", gpu ? gpu : "unknown", driver ? driver : "unknown");
+         s3tc_ = ProbeS3tc();
+         scale_ = app::RenderScale(height_);
+         LOGI("gl: %ux%u guest, render scale %.3f", width_, height_, scale_);
+@@ -723,6 +726,14 @@
+             GLFN(BlitFramebuffer)(0, 0, GLint(rt.w), GLint(rt.h), 0, 0, win_w, win_h, GL_COLOR_BUFFER_BIT,
+                                   filter);
+             GLFN(BindFramebuffer)(GL_FRAMEBUFFER, 0);
++            if (!reported_blit_) {
++                LOGR("gl: first blit %ux%u to %dx%d, pending GL error %04X",
++                     rt.w, rt.h, win_w, win_h, unsigned(glGetError()));
++                reported_blit_ = true;
++            }
++        } else if (!reported_missing_target_) {
++            LOGR("gl: no rendered target for front buffer %08X at %dx%d", front.data, win_w, win_h);
++            reported_missing_target_ = true;
+         }
+ 
+         if (app::kGame.ui) {
+@@ -735,7 +746,15 @@
+             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+         }
+ 
+-        SDL_GL_SwapWindow(win);
++        if (!SDL_GL_SwapWindow(win)) {
++            if (!reported_swap_failure_) {
++                LOGE("gl: swap failed at %dx%d: %s", win_w, win_h, SDL_GetError());
++                reported_swap_failure_ = true;
++            }
++            ApplySettings();
++            app::Pace();
++            return;
++        }
+         g_visible_presents.fetch_add(1, std::memory_order_relaxed);
+         ApplySettings();
+         app::Pace();
+@@ -1286,6 +1305,9 @@
+     GLuint ubo_dc_ = 0, ubo_vc_ = 0;
+     std::array<std::array<float, 4>, kVertexConstants> last_vsc_{};
+     std::unordered_map<uint64_t, GlProgram> progs_;
++    bool reported_blit_ = false;
++    bool reported_missing_target_ = false;
++    bool reported_swap_failure_ = false;
+     std::unordered_map<uint32_t, RenderTarget> targets_;
+     std::unordered_map<uint32_t, DepthTarget> depths_;
+     std::unordered_map<uint32_t, CachedTex> textures_;
