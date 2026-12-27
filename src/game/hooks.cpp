@@ -19,6 +19,7 @@
 #include "common/native_hints.h"
 #include "common/binding_prompts.h"
 #include "common/language.h"
+#include "common/missile_charge.h"
 #include "common/simulation.h"
 #include "common/view.h"
 #include "core/log.h"
@@ -30,6 +31,15 @@
 // Skip the owner's optional attachment lookup and finish the guest's cleanup.
 bool HasNoActorUpdateOwner(X86Context& ctx, uint8_t*) {
     return ctx.eax == 0;
+}
+
+// Immediately after ChargeTrack adds dt * rate, before the fight graph tests for a full charge.
+void FinishMissilePackCharge(X86Context& ctx, uint8_t* base) {
+    const uint32_t params = X86_MEM32(ctx.esi + 0x1C);
+    const uint32_t charge = ctx.eax + 0x1E58;
+    if (hulk::MissileChargeNeedsRounding(X86_MEM32(params + 0x14), X86_MEMF32(params + 0x10),
+                                         X86_MEMF32(params + 0x1C), X86_MEMF32(charge)))
+        X86_MEMF32(charge) = 1.0f;
 }
 
 // the frontend's callbacks object (thiscall, owner; ret 4): registers each function the FE scripts name, then the

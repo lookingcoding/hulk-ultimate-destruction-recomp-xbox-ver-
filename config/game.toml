@@ -29,6 +29,12 @@ at = 0x3B965
 call = "HasNoActorUpdateOwner"
 on_true = 0x3B9ED
 
+# ChargeTrack's phase-zero store. EAX still points to the actor before AL becomes the return value.
+[[hook]]
+at = 0x171B75
+after = true
+call = "FinishMissilePackCharge"
+
 # functions the host replaces or calls by name, 0 where the image has none
 [symbols]
 _CIacos                                              = 0x33FAE0

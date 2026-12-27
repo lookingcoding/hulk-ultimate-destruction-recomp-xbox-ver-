@@ -30,6 +30,12 @@ at = 0x3B995
 call = "HasNoActorUpdateOwner"
 on_true = 0x3BA1D
 
+# Same ChargeTrack store as EU 0x171B75.
+[[hook]]
+at = 0x171935
+after = true
+call = "FinishMissilePackCharge"
+
 # functions the host replaces or calls by name, 0 where the image has none
 [symbols]
 _CIacos                                              = 0x3441F0
