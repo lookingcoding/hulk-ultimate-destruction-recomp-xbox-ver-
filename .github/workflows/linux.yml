@@ -67,7 +67,8 @@ jobs:
           cmake --build "$BUILD_DIR" --parallel "$(nproc)" --target
           hulk_loader hulk_modtool xbe_recomp xbe_symbols compiler_files
           HulkRecompiled HulkRecompiledUSA
-          hulk_simulation_tests hulk_vehicle_spring_tests hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
+          hulk_simulation_tests hulk_vehicle_spring_tests hulk_missile_charge_tests
+          hulk_analysis_tests hulk_kernel_io_tests hulk_display_menu_tests
           hulk_cheat_tests hulk_native_screen_tests hulk_hint_eu_tests hulk_hint_usa_tests
           hulk_input_tests hulk_input_usa_tests hulk_mouse_tests hulk_bindings_tests
           hulk_controls_tests hulk_controls_usa_tests
