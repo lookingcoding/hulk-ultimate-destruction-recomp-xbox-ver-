@@ -128,6 +128,10 @@ jobs:
           const uint32_t X86CodeBase = 0x10000, X86CodeEnd = 0x20000, X86EntryPoint = 0x10000;
           X86_FUNC(__imp__sub_00010000) { (void)ctx; (void)base; }
           X86_WEAK_FUNC(sub_00010000, __imp__sub_00010000)
+          extern "C" void guest_bridge(void (*callback)()) {
+              callback();
+              asm volatile("" ::: "memory"); // keep a guest frame on the stack
+          }
           EOF
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/clang" \
             -std=c++20 -O2 -fPIC -fno-strict-aliasing -nostdinc -nostdinc++ -w -DX86_GAME_CODE \
@@ -135,7 +139,20 @@ jobs:
             -isystem "$appdir/usr/bin/game/compiler/include/freestanding" \
             -c "$smoke_dir/test_game.cpp" -o "$smoke_dir/test_game.o"
           LD_LIBRARY_PATH="$appdir/usr/lib" "$appdir/usr/bin/game/compiler/ld.lld" \
-            -shared --allow-shlib-undefined -o "$smoke_dir/libtest_game.so" "$smoke_dir/test_game.o"
+            -shared --eh-frame-hdr --allow-shlib-undefined -o "$smoke_dir/libtest_game.so" "$smoke_dir/test_game.o"
+          grep -F 'link_cmd{lld, "-shared", "--eh-frame-hdr"' sdk/runtime/app/game_code.cpp
+          readelf -lW "$smoke_dir/libtest_game.so" | grep GNU_EH_FRAME
+          cat > "$smoke_dir/unwind.cpp" <<'EOF'
+          extern "C" void guest_bridge(void (*)());
+          struct Resume {};
+          int main() {
+              try { guest_bridge([] { throw Resume{}; }); }
+              catch (const Resume&) { return 0; }
+              return 1;
+          }
+          EOF
+          c++ "$smoke_dir/unwind.cpp" -L"$smoke_dir" -ltest_game -Wl,-rpath,'$ORIGIN' -o "$smoke_dir/unwind"
+          "$smoke_dir/unwind"
           nm -D "$smoke_dir/libtest_game.so" | grep -q " X86FuncMappings$"
           rm -rf "$smoke_dir"
           cat > "$appdir/AppRun" <<'EOF'

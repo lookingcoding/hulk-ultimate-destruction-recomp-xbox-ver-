@@ -13,6 +13,22 @@
 #include "common/view.h"
 #include "core/input.h"
 #include "kernel/memory.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include "kernel/kernel.h"
+#endif
+
+void hulk::RequestGameExit() {
+#ifdef _WIN32
+    // Let the window thread unload plugins and restore the desktop display mode.
+    if (auto window = static_cast<HWND>(app::Window())) PostMessageW(window, WM_CLOSE, 0, 0);
+#else
+    kernel::Shutdown(0);
+#endif
+}
 
 // SDL3, linked into the executable for the runtime's controllers (input::Init opens it before boot)
 extern "C" bool SDL_HasGamepad(void);

@@ -1,7 +1,9 @@
 #include <bit>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include "common/simulation.h"
+#include "common/render_camera.h"
 #include "common/addresses.h"
 #include "common/cheats.h"
 #include "common/lua_mods.h"
@@ -102,6 +104,9 @@ X86_FUNC(WORLD_UPDATE) {
         stats = {}; stats.presents = presents;
     };
     // Preserve the original paused/frontend branch and discard fractional time at transitions.
+    if (owner != world || path != hulk::UpdatePath::Accumulator ||
+        !(elapsed < hulk::SimulationClock::kStep * .99f))
+        hulk::render_camera = {};
     if (owner != world) { clock.Reset(); owner = world; }
     if (path == hulk::UpdatePath::Paused6 || path == hulk::UpdatePath::Paused7 ||
         path == hulk::UpdatePath::Nonpositive) {
@@ -151,6 +156,7 @@ X86_FUNC(WORLD_UPDATE) {
         return;
     }
     const unsigned steps = clock.Advance(elapsed);
+    hulk::render_camera.fraction = clock.Fraction();
     stats.steps += steps;
     report();
     if (!steps) { ctx.esp += 12; return; }  // thiscall, two arguments, ret 8
@@ -171,6 +177,12 @@ X86_FUNC(WORLD_UPDATE) {
         X86_MEM32(stack + 8) = std::bit_cast<uint32_t>(hulk::SimulationClock::kStep);
         hulk::g_world_dt = hulk::SimulationClock::kStep;  // the step the update runs with
         WORLD_UPDATE_ORIGINAL(ctx, base);
+        if (elapsed < hulk::SimulationClock::kStep * .99f) {
+            const uint32_t manager = X86_MEM32(hulk::addr::kRenderManager);
+            hulk::CameraPose pose{};
+            if (manager) std::memcpy(pose.data(), base + manager + 0x1C, sizeof pose);
+            hulk::render_camera.Sample(manager, pose);
+        }
         const uint32_t eax = ctx.eax;
         hulk::cheats::RunAppliers(ctx, base);  // cheats.h: after the world's update, on its thread
         ctx.eax = eax;

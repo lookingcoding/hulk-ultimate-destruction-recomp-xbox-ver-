@@ -21,6 +21,7 @@
 #include "common/language.h"
 #include "common/missile_charge.h"
 #include "common/simulation.h"
+#include "common/render_camera.h"
 #include "common/view.h"
 #include "core/log.h"
 #include "cpu/x86_ops.h"
@@ -283,6 +284,10 @@ X86_FUNC(HULK_SUB_RENDER_FRAME) {
             applied = generation;
         }
     }
+    // A render without a world step would otherwise reuse the cached 60 Hz view.
+    const uint32_t manager = X86_MEM32(hulk::addr::kRenderManager);
+    if (manager && hulk::render_camera.ready && manager == hulk::render_camera.manager)
+        X86_MEM8(manager + kViewSet) = 0;
     HULK_IMP(HULK_SUB_RENDER_FRAME)(ctx, base);
 }
 
@@ -303,6 +308,21 @@ X86_FUNC(HULK_SUB_SET_VIEW) {
     }
     X86_MEM32(ctx.esp + kFov) = std::bit_cast<uint32_t>(wide);
     X86_MEM32(ctx.esp + kFar) = std::bit_cast<uint32_t>(distant);
+    const uint32_t transform = X86_MEM32(ctx.esp + 4);
+    const auto& camera = hulk::render_camera;
+    hulk::CameraPose blended;
+    if (camera.manager && transform == camera.manager + 0x1C &&
+        std::memcmp(base + transform, camera.current.data(), sizeof blended) == 0 && camera.Blend(blended)) {
+        // Only the render layer sees this pose, including during exception unwinding.
+        struct RestorePose {
+            uint8_t* address;
+            hulk::CameraPose pose;
+            ~RestorePose() { std::memcpy(address, pose.data(), sizeof pose); }
+        } restore{base + transform, camera.current};
+        std::memcpy(base + transform, blended.data(), sizeof blended);
+        HULK_IMP(HULK_SUB_SET_VIEW)(ctx, base);
+        return;
+    }
     HULK_IMP(HULK_SUB_SET_VIEW)(ctx, base);
 }
 

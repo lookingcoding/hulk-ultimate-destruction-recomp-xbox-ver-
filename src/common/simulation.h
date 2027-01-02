@@ -11,6 +11,7 @@ class SimulationClock {
 public:
     static constexpr float kStep = 1.0f / 60.0f;
     void Reset() { remainder_ = 0; }
+    float Fraction() const { return float(remainder_ / double(kStep)); }
     unsigned Advance(float elapsed) {
         if (!std::isfinite(elapsed) || elapsed <= 0) { Reset(); return 0; }
         // Match the guest clock's four-tick (1/15 s) stall bound. Never build an unbounded backlog.

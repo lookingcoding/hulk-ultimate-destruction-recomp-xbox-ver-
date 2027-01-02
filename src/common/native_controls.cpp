@@ -50,11 +50,13 @@ constexpr uint32_t kRegisterFloat = 0xFC440, kSetSlider = 0xF1C90, kRawText = 0x
 constexpr uint32_t kShowDialog = 0xBE390, kCloseDialog = 0xE65C0;
 #endif
 constexpr uint32_t kSync = 0x140, kFirstRow = 0x141, kReset = 0x148, kMouseReset = 0x149;
+constexpr uint32_t kExit = 0x14A, kExitYes = 0x14B;
 constexpr uint32_t kX = 0x150, kY = 0x151, kInvert = 0x152, kPage = 0x154;
 constexpr size_t kRows = 7, kPages = (bindings::ActionCount + kRows - 1) / kRows;
 const char* kRowsNames[] = {"pc_controls_action0", "pc_controls_action1", "pc_controls_action2", "pc_controls_action3", "pc_controls_action4", "pc_controls_action5", "pc_controls_action6"};
 ControlsMouseHooks mouse{};
-enum class Dialog { None, ChooseSlot, More, Capture, Conflict, Reset, ResetMouse, Unbind };
+enum class Dialog { None, ChooseSlot, More, Capture, Conflict, Reset, ResetMouse, Unbind, Exit };
+bool exit_confirmed = false;
 Dialog dialog = Dialog::None; // guest frontend thread only
 size_t page = 0;
 int edit_slot = 0; // Primary (0), Alternate (1), or append (-1)
@@ -140,7 +142,7 @@ bool Show(X86Context& ctx, Dialog kind, const std::string& message,
     if (!manager || kernel::R32(manager + 0x2218)) return false;
     const auto esp = ctx.esp;
     auto name = GuestString(ctx, "pc_controls_dialog");
-    auto msg = GuestString(ctx, "TBS_PC_BIND_MESSAGE");
+    auto msg = GuestString(ctx, kind == Dialog::Exit ? "TBS_PC_EXIT_PROMPT" : "TBS_PC_BIND_MESSAGE");
     auto l = GuestString(ctx, left), m = GuestString(ctx, middle), r = GuestString(ctx, right);
     ctx.ecx = manager;
     bool shown = kernel::CallGuest(ctx, kShowDialog, {name, msg, l, m, r, selection, 0, 0}) != 0;
@@ -148,7 +150,7 @@ bool Show(X86Context& ctx, Dialog kind, const std::string& message,
     if (shown) {
         dialog = kind;
         modal.store(true);
-        Caption(ctx, "pc_controls_message", message);
+        if (kind != Dialog::Exit) Caption(ctx, "pc_controls_message", message);
     }
     return shown;
 }
@@ -262,6 +264,7 @@ std::string NativeControlsScript(const char* title, const char* row, bool main, 
         if (main) s += "        $MACRO_INSERT FormatMenuItem" + nl;
         else s += "        halign center" + nl + "        SelectedDrawable \"FE_selectBar\"" + nl +
                   "        NotSelectedDrawable \"FE_backgroundBar\"" + nl;
+        if (main && i == 2) s += "        OnSelect function \"PCExitYes\"" + nl;
         s += "        OnSelect popdialog" + nl + "        OnHighlight function \"UpdateControlButtonString\" \"DynamicControlButtonLabel\" \"3\"" + nl;
         s += "        TransitionAnimEnter \"fadein\"" + nl + "        TransitionAnimExit \"fadeout\"" + nl + "    }" + nl;
         s += "    " + std::string(positions[i]) + "Button \"" + name + "\"" + nl;
@@ -276,28 +279,35 @@ std::string NativeControlsScript(const char* title, const char* row, bool main, 
 
 void RegisterControlsCallbacks(X86Context& ctx) {
     const auto saved = ctx;
-    const char* funcs[] = {"PCControlsSync", "PCControlsRow0", "PCControlsRow1", "PCControlsRow2", "PCControlsRow3", "PCControlsRow4", "PCControlsRow5", "PCControlsRow6", "PCControlsReset", "PCControlsMouseReset"};
+    const char* funcs[] = {"PCControlsSync", "PCControlsRow0", "PCControlsRow1", "PCControlsRow2", "PCControlsRow3", "PCControlsRow4", "PCControlsRow5", "PCControlsRow6", "PCControlsReset", "PCControlsMouseReset", "PCExitGame", "PCExitYes"};
     const char* values[] = {"PCMouseXChanged", "PCMouseYChanged", "PCMouseInvertChanged", "PCBindingPageChanged"};
     const uint32_t owners[] = {kX, kY, kInvert, kPage};
-    for (unsigned i = 0; i < 14; i++) {
+    constexpr unsigned functions = std::size(funcs);
+    for (unsigned i = 0; i < functions + std::size(values); i++) {
         ctx.esp = saved.esp;
-        bool fn = i < 10;
-        auto name = GuestString(ctx, fn ? funcs[i] : values[i - 10]);
+        bool fn = i < functions;
+        auto name = GuestString(ctx, fn ? funcs[i] : values[i - functions]);
         uint32_t f = kernel::CallGuest(ctx, addr::kGuestNew, {12});
         if (!f) break;
         kernel::W32(f, fn ? addr::kFunctorVtable : addr::kIntFunctorVtable);
-        kernel::W32(f + 4, fn ? kSync + i : owners[i - 10]);
+        kernel::W32(f + 4, fn ? kSync + i : owners[i - functions]);
         kernel::W32(f + 8, fn ? addr::kSyncHandler : addr::kSharedHandler);
-        kernel::CallGuest(ctx, fn ? addr::kRegisterCallback : i < 12 ? kRegisterFloat : addr::kRegisterIntCallback, {name, f});
+        kernel::CallGuest(ctx, fn ? addr::kRegisterCallback : i < functions + 2 ? kRegisterFloat : addr::kRegisterIntCallback, {name, f});
     }
     ctx = saved;
 }
 
 bool NativeControlsFunction(X86Context& ctx, uint32_t owner) {
-    if (owner < kSync || owner > kMouseReset) return false;
+    if (owner < kSync || owner > kExitYes) return false;
     const auto saved = ctx;
     if (owner == kSync) Sync(ctx);
-    else if (owner == kReset) Show(ctx, Dialog::Reset, "Reset all keyboard/mouse keybinds?", "TBS_PC_BIND_RESET", "", "TBS_PC_BIND_CANCEL", 2);
+    else if (owner == kExit) {
+        exit_confirmed = false;
+        Show(ctx, Dialog::Exit, "", "TBS_MENU_ITEM_NO", "", "TBS_MENU_ITEM_YES", 0);
+    } else if (owner == kExitYes) {
+        // A stale selection after a backout or a different dialog must never quit.
+        exit_confirmed = dialog == Dialog::Exit;
+    } else if (owner == kReset) Show(ctx, Dialog::Reset, "Reset all keyboard/mouse keybinds?", "TBS_PC_BIND_RESET", "", "TBS_PC_BIND_CANCEL", 2);
     else if (owner == kMouseReset) Show(ctx, Dialog::ResetMouse, "Reset mouse sensitivity and inversion?", "TBS_PC_MOUSE_RESET", "", "TBS_PC_BIND_CANCEL", 2);
     else if (size_t i = page * kRows + owner - kFirstRow; i < bindings::ActionCount) {
         action = bindings::Action(i);
@@ -354,11 +364,13 @@ void TickNativeControls(X86Context& ctx) {
         }
     }
     if (cancel_dialog.exchange(false) && dialog != Dialog::None) {
-        ctx.ecx = manager;
-        kernel::CallGuest(ctx, kCloseDialog, {});
+        if (kernel::R32(manager + 0x2218)) {
+            ctx.ecx = manager;
+            kernel::CallGuest(ctx, kCloseDialog, {});
+        }
+        if (dialog != Dialog::Exit) refresh.store(true);
         dialog = Dialog::None;
         modal.store(false); capture.store(false); pending.store(-1);
-        refresh.store(true);
     }
     if (dialog != Dialog::None && !kernel::R32(manager + 0x2218)) {
         auto choice = kernel::R32(manager + 0x221C);
@@ -367,6 +379,7 @@ void TickNativeControls(X86Context& ctx) {
         modal.store(false);
         capture.store(false); pending.store(-1);
         if (closed == Dialog::Conflict && choice < 2) Commit(choice == 0);
+        if (closed == Dialog::Exit && exit_confirmed && choice == 2) RequestGameExit();
         if (closed == Dialog::Reset && choice == 0) { bindings::Reset(); Save(); }
         if (closed == Dialog::ResetMouse && choice == 0) {
             if (mouse.set_x) { mouse.set_x(1.f); mouse.set_y(1.f); mouse.set_invert_y(false); }

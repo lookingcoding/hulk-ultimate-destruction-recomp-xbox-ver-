@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -19,7 +20,7 @@
 #include "common/rcf.h"
 #include "common/view.h"
 #include "kernel/kernel.h"
-namespace hulk { bool BackgroundTest() { return false; } }
+namespace hulk { bool BackgroundTest() { return false; } void RequestGameExit() { std::abort(); } }
 
 // Serve the real misc.rcf through the display menu's view and read it back as the game's cement library reader does.
 namespace app {
@@ -313,6 +314,16 @@ int main(int argc, char** argv) {
     Check(std::memcmp(back.data(), rcf.data(), back.size()) == 0, "back to the keyboard's prompts");
     std::string main_menu, pause_menu;
     for (const std::string& s : scripts) (s.find("AddScreen \"main\"") != std::string::npos ? main_menu : pause_menu) = s;
+    const auto main_at = main_menu.find("AddScreen \"main\"");
+    const auto exit_at = main_menu.find("text \"TBS_PC_EXIT_GAME\" 1");
+    Check(main_at < exit_at && exit_at < main_menu.find("AddScreen", main_at + 1) &&
+          main_menu.find("OnSelect function \"PCExitGame\"", exit_at) < main_menu.find("}", exit_at),
+          "Exit Game is a native main-screen button");
+    Check(pause_menu.find("PCExit") == std::string::npos, "pause menu has no Exit Game action");
+    for (const auto& table : tables)
+        Check(table.find("TBS_PC_EXIT_GAME\t") != std::string::npos && table.find("TBS_PC_EXIT_PROMPT\t") != std::string::npos &&
+              table.find("TBS_MENU_ITEM_NO\t") != std::string::npos && table.find("TBS_MENU_ITEM_YES\t") != std::string::npos,
+              "Exit Game, prompt and native choices in every language table");
     // The frontend's property parser reads a script line into a 256-byte stack buffer and duplicates it 256 bytes
     // above (0x000F9BF0), so a longer line overruns the guest stack: every line the editor writes must stay under it
     for (const std::string* script : {&main_menu, &pause_menu}) {
@@ -493,8 +504,11 @@ int main(int argc, char** argv) {
     kernel::W32(0x9220, 0x9300);      // its story-mode manager (+0x20): the mission ids and StartMission's this
     hulk::RegisterDisplayCallbacks(ctx);
     Check(ctx.esp == 0x80000, "the guest's stack is as it was");
-    Check(kernel::registered.size() == 38, "display, cheat and mission callbacks plus the Controls entry");
-    if (kernel::registered.size() == 38) {
+    Check(kernel::registered.size() == 40, "display, cheat, mission, Controls and exit callbacks");
+    if (kernel::registered.size() == 40) {
+        Check(kernel::registered[34].first == "PCExitGame" && kernel::registered[34].second[1] == 0x14A &&
+              kernel::registered[35].first == "PCExitYes" && kernel::registered[35].second[1] == 0x14B,
+              "Exit Game and Yes route to their own callbacks");
         Check(kernel::registered[1].first == "PCResolutionChanged", "named as the script names them");
         Check(kernel::registered[1].second == std::vector<uint32_t>({0x409B40, 0x101, 0xBBEC0}), "functor through the shared handler");
         Check(kernel::registered[6].first == "PCRenderDistanceChanged", "the render distance's");

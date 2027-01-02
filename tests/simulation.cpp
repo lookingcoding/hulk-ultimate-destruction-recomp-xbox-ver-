@@ -2,8 +2,35 @@
 #include <cstdio>
 #include <limits>
 #include "common/simulation.h"
+#include "common/render_camera.h"
 
 int main() {
+    for (unsigned fps : {90u, 120u, 144u, 240u}) {
+        hulk::SimulationClock timer;
+        hulk::RenderCamera camera;
+        hulk::CameraPose pose{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}, view{};
+        float last = -1;
+        for (unsigned frame = 0; frame < fps; ++frame) {
+            if (timer.Advance(1.f / fps)) {
+                pose[12] += 1;
+                camera.Sample(1, pose);
+            }
+            camera.fraction = timer.Fraction();
+            if (!camera.ready) continue;
+            if (!camera.Blend(view) || view[12] <= last ||
+                std::abs(view[12] - ((frame + 1) * 60.f / fps - 1)) > .0001f) return 41;
+            last = view[12];
+        }
+        pose[12] += 100;
+        camera.Sample(1, pose);
+        if (camera.Blend(view)) return 42;
+        camera.Sample(2, pose);
+        if (camera.Blend(view)) return 43;
+        pose[0] = pose[5] = 0;
+        pose[1] = 1; pose[4] = -1;
+        camera.Sample(2, pose);
+        if (camera.Blend(view)) return 44;
+    }
     for (unsigned fps : {30u, 60u, 120u, 144u}) {
         hulk::SimulationClock clock;
         unsigned ticks = 0;

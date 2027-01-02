@@ -374,12 +374,20 @@ void StepTowardTarget(Clock::time_point now) {
     bool selector = false;
     const std::optional<Slot> cur = HighlightedSlot(&selector);
     if (!cur) {
-        if (t.press) Pulse(mouse_left);
+        // A dialog may have opened since this row was clicked. Never forward the old click to it.
         t.active = false;
         return;
     }
     const bool want_tab = t.slot.row == 0, at_tab = cur->row == 0;
     if (want_tab != at_tab) {
+        // Exit Game sits directly below the main tabs. Step into the list once and
+        // wait for Dolly to report the highlighted row before issuing Select.
+        if (at_tab && t.press && t.slot.row == 5 && !t.steps) {
+            dpad_steps.Push(0x02u);
+            t.steps++;
+            t.next_step = now + std::chrono::milliseconds(90);
+            return;
+        }
         if (want_tab && t.press && !t.back_sent) {
             Pulse(mouse_right);
             t.back_sent = true;

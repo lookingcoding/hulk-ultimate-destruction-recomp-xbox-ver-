@@ -71,6 +71,8 @@ struct Text {
 };
 
 const Text kTexts[] = {
+    {"TBS_PC_EXIT_GAME", {"Exit Game", "Quitter le jeu", "Salir del juego", "Esci dal gioco"}},
+    {"TBS_PC_EXIT_PROMPT", {"Exit Game?", "Quitter le jeu ?", "¿Salir del juego?", "Uscire dal gioco?"}},
     {"TBS_PC_CONTROLS", {"Controls / Keybinds", "Commandes / Touches", "Controles / Teclas", "Comandi / Tasti"}},
     {"TBS_PC_DISPLAY_OPTIONS", {"Display Options", "Options d'affichage", "Opciones de pantalla", "Opzioni schermo"}},
     {"TBS_PC_DISPLAY_MODE", {"Display Mode", "Mode d'affichage", "Modo de pantalla", "Modalità schermo"}},
@@ -464,6 +466,17 @@ std::optional<Script> EditScript(const std::string& script, const Layout& l) {
 
     std::string in = script;
     if (l.main) {
+        // Row six belongs to Mission Select. Keep Exit on the same screen as the three tabs.
+        const size_t main = in.find("AddScreen \"main\"");
+        if (main != std::string::npos) {
+            const size_t at = in.find("    ifbuild DEBUG TUNE", main);
+            if (at < in.find("AddScreen", main + 1))
+                in.insert(at, "    AddTextButton \"FEsubMenu_text5\"" + nl + "    {" + nl +
+                    "        text \"TBS_PC_EXIT_GAME\" 1" + nl +
+                    "        OnSelect function \"PCExitGame\"" + nl +
+                    "        OnHighlight function \"UpdateControlButtonString\" \"DynamicControlButtonLabel\" \"1\"" + nl +
+                    "        $MACRO_INSERT menu_item_5" + nl + "        halign left" + nl + "    }" + nl + nl);
+        }
         // The disc's own mission selector on the main menu is its debug picker: the release script leaves its text
         // off (0) and names none of the missions. Turn it on, give it the story, and have the host start the chosen
         // mission; the "main" screen keeps its count, so no screen is added (the script is at the 64-screen cap).

@@ -103,6 +103,23 @@ static bool TestEnterMenus(const char* slot_name) {
     if (!Check(pad.analog[0] == 255 && pad.buttons == 0, "Enter no longer selects ordinary menu rows")) return false;
 
     reset();
+    auto highlight = [&](const char* name) {
+        uint64_t id = 0;
+        for (; *name; ++name) id = (id * 0x1003Full) ^ uint64_t(*name);
+        write(text + 0x20, id);
+    };
+    highlight("FEmain_center_title");
+    hulk::SetClientSize(640, 480);
+    hulk::KeyboardMessage(nullptr, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(320, 218), nullptr);
+    hulk::KeyboardMessage(nullptr, WM_LBUTTONUP, 0, MAKELPARAM(320, 218), nullptr);
+    pad = poll();
+    if (!Check(pad.buttons == 2 && !pad.analog[0], "Exit click selected the tab before navigating")) return false;
+    highlight("FEsubMenu_text5");
+    Sleep(40); poll(); Sleep(65); poll();
+    if (!Check(poll().analog[0] == 255, "Exit click did not confirm the highlighted row")) return false;
+    write(text + 0x20, hash);
+
+    reset();
     write(selector, hulk::addr::kTextSelectorVtable);
     write(manager + 0x1760, uint32_t(0x30000));  // confirmation dialog overlays the selector
     key(WM_KEYDOWN);

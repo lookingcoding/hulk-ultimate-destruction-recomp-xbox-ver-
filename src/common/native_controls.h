@@ -5,6 +5,7 @@
 struct X86Context;
 namespace input { struct Pad; }
 namespace hulk {
+void RequestGameExit();
 // All rendering and navigation belong to the game's Dolly frontend.
 struct ControlsMouseHooks {
     float (*get_x)(); void (*set_x)(float);

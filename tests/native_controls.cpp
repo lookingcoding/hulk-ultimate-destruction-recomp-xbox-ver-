@@ -19,6 +19,8 @@ constexpr uint32_t raw_text = 0xF79A0, slider = 0xF1A70, show_dialog = 0xBE230, 
 constexpr uint32_t raw_text = 0xF7BC0, slider = 0xF1C90, show_dialog = 0xBE390, close_dialog = 0xE65C0;
 #endif
 int failures = 0, saved = 0;
+int exits = 0;
+bool exit_prompt = false;
 float x = 1, y = 1;
 bool inverted = false;
 std::map<std::string, uint32_t> widgets;
@@ -28,7 +30,7 @@ void Check(bool ok, const char* label) { if (!ok) { std::printf("FAIL: %s\n", la
 void Close(uint32_t choice) { kernel::W32(0x20000 + 0x2218, 0); kernel::W32(0x20000 + 0x221c, choice); }
 }
 namespace app { void Save() { saved++; } }
-namespace hulk { void NoteSettingChanged() {} bool BackgroundTest() { return false; } }
+namespace hulk { void NoteSettingChanged() {} bool BackgroundTest() { return false; } void RequestGameExit() { exits++; } }
 namespace logx { void Write(Level, const char*, ...) {} }
 namespace kernel {
 uint8_t* g_base = memory.data();
@@ -44,6 +46,11 @@ uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t co
     }
     if (fn == slider || fn == 0x777000) return 0;
     if (fn == show_dialog) {
+        if (exit_prompt) {
+            auto key = [&](int i) { return std::string(reinterpret_cast<char*>(HostPtr(args[i]))); };
+            Check(key(1) == "TBS_PC_EXIT_PROMPT" && key(2) == "TBS_MENU_ITEM_NO" && key(3).empty() && key(4) == "TBS_MENU_ITEM_YES" &&
+                  args[5] == 0, "Exit defaults to No and uses native localized choices");
+        }
         Check(count == 8 && ctx.ecx == 0x20000, "native dialog ABI");
         Check(std::string(reinterpret_cast<char*>(HostPtr(args[0]))) == "pc_controls_dialog", "native dialog template");
         W32(0x22218, 0x24000); return 1;
@@ -119,6 +126,21 @@ int main() {
     NativeControlsFunction(ctx, 0x149); Choose(0);
     Check(x == 1 && y == 1 && !inverted && Matches(*Get(), Action::MoveUp, 'W'), "mouse reset restores only mouse defaults");
     Check(saved >= 7, "edits request config persistence");
+    exit_prompt = true;
+    auto Exit = [&] {
+        Check(NativeControlsFunction(ctx, 0x14A) && kernel::R32(0x22218), "opens exit prompt");
+    };
+    Exit(); Choose(0);
+    Exit(); Choose(2); // stale selection with no explicit Yes action
+    Exit(); ControlsMessage(0x100, 27, 0, &result); TickNativeControls(ctx);
+    ControlsMessage(0x101, 27, 0, &result);
+    pad = {}; ControlsPad(0, pad);
+    Exit(); pad.analog[1] = 255; pad.buttons = 0x10; ControlsPad(0, pad);
+    Check(!pad.analog[1] && !pad.buttons, "B and Start cannot escape to the menu");
+    NativeControlsFunction(ctx, 0x14B); Choose(2);
+    Check(exits == 0, "No, stale selection, Escape and simultaneous Back/Yes never quit");
+    Exit(); NativeControlsFunction(ctx, 0x14B); Choose(2); TickNativeControls(ctx);
+    Check(exits == 1, "explicit Yes requests exactly one shutdown");
     for (size_t a = 0; a < ActionCount; a++) {
         NativeControlsValue(0x154, uint32_t(a / 7)); TickNativeControls(ctx);
         std::string name = "pc_controls_action" + std::to_string(a % 7);
@@ -130,6 +152,8 @@ int main() {
     for (bool main : {false, true}) {
         auto script = NativeControlsScript(main ? "FEsubMenu_title" : "FEpause_title", main ? "FEsubMenu_text" : "FEpause_text", main, "\r\n");
         auto parent_start = script.find("AddScreen \"pc_controls\"");
+        Check((script.find("OnSelect function \"PCExitYes\"\r\n        OnSelect popdialog") != std::string::npos) == main,
+              "Yes runs before the main dialog is popped");
         auto keys_start = script.find("AddScreen \"pc_keybinds\"");
         auto parent = script.substr(parent_start, keys_start - parent_start);
         auto keys = script.substr(keys_start, script.find("AddDialog", keys_start) - keys_start);

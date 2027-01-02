@@ -1,0 +1,17 @@
+diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
+--- a/runtime/app/game_code.cpp
++++ b/runtime/app/game_code.cpp
+@@ -927,5 +927,5 @@
+     struct stat st {};
+     if (::stat(bin_exe.c_str(), &st) != 0) return {};
+-    return std::to_string(st.st_size) + " " + std::to_string(st.st_mtime) + " " + Sha1(xbe);
++    return "eh-frame-hdr-v1 " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime) + " " + Sha1(xbe);
+ }
+ 
+@@ -1004,5 +1004,5 @@
+     std::string lld = "ld.lld";
+     if (fs::exists(compiler / "ld.lld")) lld = (compiler / "ld.lld").string();
+-    std::vector<std::string> link_cmd{lld, "-shared", "--allow-shlib-undefined", "-o", so_out.string()};
++    std::vector<std::string> link_cmd{lld, "-shared", "--eh-frame-hdr", "--allow-shlib-undefined", "-o", so_out.string()};
+     link_cmd.insert(link_cmd.end(), objs.begin(), objs.end());
+     if (!RunProcess(link_cmd)) {
